@@ -9,16 +9,18 @@
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 
 from lxml import etree
 from pptx import Presentation
-from pptx.chart.data import CategoryChartData
+from pptx.chart.data import CategoryChartData, XyChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Emu, Pt
 
+from ..composing.notes import with_transition
 from ..models import Box, DeckPlan, ImageFill, PlannedSlide, TemplateModel, TextFill, TextSlot, VisualFill
 from ..ooxml.reader import NS, q
 
@@ -28,22 +30,31 @@ _CHART_TYPES = {
     "column": XL_CHART_TYPE.COLUMN_CLUSTERED, "bar": XL_CHART_TYPE.BAR_CLUSTERED,
     "line": XL_CHART_TYPE.LINE_MARKERS, "area": XL_CHART_TYPE.AREA,
     "pie": XL_CHART_TYPE.PIE, "doughnut": XL_CHART_TYPE.DOUGHNUT,
+    "column_stacked": XL_CHART_TYPE.COLUMN_STACKED, "bar_stacked": XL_CHART_TYPE.BAR_STACKED,
+    "histogram": XL_CHART_TYPE.COLUMN_CLUSTERED, "scatter": XL_CHART_TYPE.XY_SCATTER,
 }
 
 
 def build_pptx(plan: DeckPlan, tm: TemplateModel, out: Path, prune_layouts: bool = True) -> Path:
     prs = Presentation(plan.template_file)
     originals = list(prs.slides)
-    for ps in plan.slides:
+    for k, ps in enumerate(plan.slides):
         src = originals[ps.template_slide]
         dst = clone_slide(prs, src)
         apply_plan(dst, ps, tm.slides[ps.template_slide], prs)
+        nxt = plan.slides[k + 1].title if k + 1 < len(plan.slides) else None
+        notes = with_transition(ps.notes, nxt) if ps.notes is not None else None   # порядок — итоговый, после аудита
+        if notes:
+            dst.notes_slide.notes_text_frame.text = notes
     for s in originals:
         _drop_slide(prs, s)
     if prune_layouts:
         _prune_layouts(prs)
     out.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out))
+    if tm.design.brand is not None and tm.design.brand.applied:
+        from ..brand.apply import rebrand_file
+        rebrand_file(out, tm.design)          # цвета, шрифты и логотип бренда — по всему файлу, включая макеты и тему
     return out
 
 
@@ -167,8 +178,6 @@ def apply_plan(slide, ps: PlannedSlide, tslide, prs) -> None:
         el = _find(tree, sid)
         if el is not None:
             _remove(el)
-    if ps.notes:
-        slide.notes_slide.notes_text_frame.text = ps.notes
 
 
 def _style(el, op) -> None:
@@ -307,6 +316,14 @@ def set_text(sp, tf: TextFill, slot: TextSlot | None) -> None:
                     br.append(copy.deepcopy(rt.find(q("a:rPr"))))
                 _insert(p, br, end)
             _insert(p, _prep_run(rt, line, tf.size_pt), end)
+        if tf.size_pt:                            # маркер списка абсолютного кегля (10 pt) при тексте 18 pt — точка:
+            ppr = p.find(q("a:pPr"))              # размер маркера — от текста
+            pts = ppr.find(q("a:buSzPts")) if ppr is not None else None
+            if pts is not None:
+                pct = etree.Element(q("a:buSzPct"))
+                pct.set("val", "100000")
+                pts.addprevious(pct)
+                ppr.remove(pts)
         txb.append(p)
 
 
@@ -477,13 +494,29 @@ def _visual(slide, tree, v: VisualFill, W: int, H: int) -> None:
         el = _find(tree, sid)
         if el is not None:
             anchor = anchor if anchor is not None else el
+    x, y, w, h = _emu(v.box, W, H)
+    note_h = max(int(h * 0.09), int(Pt((v.font_size or 12) * 1.6))) if v.source_note else 0
     if v.kind == "table" and v.table_shape_id:
         el = _find(tree, v.table_shape_id)
         if el is not None and v.table is not None:
-            _fill_template_table(el, v, W, H)
+            _fill_template_table(el, v, W, H, reserve=note_h)
+            fx, fy, fw, fh = _table_box(el)
+            if v.insights and v.insights_box is not None:
+                ix, iy, iw, ih = _emu(v.insights_box, W, H)
+                if ix >= fx + fw or ix + iw <= fx:   # колонка выводов рядом с таблицей образца, не поверх
+                    _add_insights(slide, v, ix, iy, iw, ih)
+            if v.source_note:                # подпись источника — сразу под таблицей образца, от края зоны графика
+                nx = max(fx, x)
+                _add_note(slide, v, nx, fy + fh, max(fx + fw, x + w) - nx, note_h)
             return
-    x, y, w, h = _emu(v.box, W, H)
-    if v.kind == "chart" and v.chart is not None:
+    if v.insights and v.insights_box is not None:
+        _add_insights(slide, v, *_emu(v.insights_box, W, H))
+    if v.source_note:                    # строка «Источник: …» — внизу зоны графика, график чуть ниже ростом
+        h -= note_h
+        _add_note(slide, v, x, y + h, w, note_h)
+    if v.kind == "cards" and v.cards:
+        frame = _add_cards(slide, v, x, y, w, h)
+    elif v.kind == "chart" and v.chart is not None:
         frame = _add_chart(slide, v, x, y, w, h)
     elif v.table is not None:
         frame = _add_table(slide, v, x, y, w, h)
@@ -501,12 +534,125 @@ def _rgb(h: str | None) -> RGBColor | None:
     return RGBColor.from_string(h.upper()) if h and len(h) == 6 else None
 
 
+SOURCE_NOTE = "Источник данных"          # имя фигуры: аудит узнаёт подпись источника и не считает её текстом на графике
+
+
+def _add_note(slide, v: VisualFill, x, y, w, h) -> None:
+    tb = slide.shapes.add_textbox(x, y, w, h)
+    tb.name = SOURCE_NOTE
+    tf = tb.text_frame
+    tf.word_wrap = True
+    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+    run = tf.paragraphs[0].add_run()
+    run.text = v.source_note
+    run.font.size = Pt(v.note_size or max(8.0, (v.font_size or 12) - 3))
+    run.font.name = v.font_family or None
+    c = _rgb(v.text_color)                # цвет текста шаблона под фон слайда
+    if c is not None:
+        run.font.color.rgb = c
+
+
+CARDS = "Ключевые показатели"           # имя группы карточек
+
+
+def _add_cards(slide, v: VisualFill, x, y, w, h):
+    """Карточки ключевых показателей: подложка, крупная цифра, подпись. Одна группа — аудит и HTML видят блок."""
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR
+    n = len(v.cards)
+    wide = w >= 2.2 * h
+    cols = n if n <= 4 and wide else min(n, 2)
+    rows = -(-n // cols)
+    gap = int(min(w, h) * 0.05)
+    cw, ch = (w - gap * (cols - 1)) // cols, (h - gap * (rows - 1)) // rows
+    grp = slide.shapes.add_group_shape()
+    grp.name = CARDS
+    pad = int(ch * 0.1)
+    for k, (value, label) in enumerate(v.cards):
+        cx, cy = x + (k % cols) * (cw + gap), y + (k // cols) * (ch + gap)
+        plate = grp.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, cx, cy, cw, ch)
+        plate.adjustments[0] = 0.08
+        plate.line.fill.background()
+        c = _rgb(v.card_fill)
+        if c is not None:
+            plate.fill.solid()
+            plate.fill.fore_color.rgb = c
+        else:
+            plate.fill.background()
+        for text, size, color, bold, top, height, anchor in (
+                (value, v.card_value_size or 32, v.header_fill, True, cy + pad, int(ch * 0.46), MSO_ANCHOR.BOTTOM),
+                (label, v.card_label_size or 12, v.text_color, False, cy + pad + int(ch * 0.5), int(ch * 0.4) - pad,
+                 MSO_ANCHOR.TOP)):
+            tb = grp.shapes.add_textbox(cx + pad, top, cw - 2 * pad, height)
+            tf = tb.text_frame
+            tf.word_wrap = not bold                     # цифра — одной строкой, подпись переносится
+            tf.vertical_anchor = anchor
+            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+            run = tf.paragraphs[0].add_run()
+            run.text = text
+            run.font.size, run.font.bold, run.font.name = Pt(size), bold, v.font_family or None
+            rgb = _rgb(color)
+            if rgb is not None:
+                run.font.color.rgb = rgb
+    return grp
+
+
+INSIGHTS = "Выводы по данным"         # имя фигуры: аудит и HTML узнают колонку тезисов рядом с графиком
+
+
+# цифра с единицей в тезисе: «+55%», «289 млн ₽», «6,3 ч», «в 2,6 раза», «r = −0,63», «Q4»
+_KEY_NUM = re.compile(r"(?:r\s*=\s*)?[+\u2212\u2013-]?\d[\d\u00a0\u202f ]*(?:[.,]\d+)?"
+                      r"(?:\s?(?:%|млн\s?₽|млрд\s?₽|тыс\.?\s?₽|₽|п\.\s?п\.|ч\b|мин\b|дн(?:ей|я)?\b|раза?\b))?")
+
+
+def _add_insights(slide, v: VisualFill, x, y, w, h) -> None:
+    """Колонка тезисов: маркер-черта и цифры с единицами — акцентом шаблона (жирно), текст — цвет текста шаблона
+    под фон. Глаз сначала цепляется за цифры, потом читает, что они значат."""
+    tb = slide.shapes.add_textbox(x, y, w, h)
+    tb.name = INSIGHTS
+    tf = tb.text_frame
+    tf.word_wrap = True
+    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+    size = v.insights_size or (v.font_size or 12) + 2
+    accent, plain = _rgb(v.insights_accent or v.text_color), _rgb(v.text_color)
+
+    def add(p, text: str, bold: bool, color) -> None:
+        if not text:
+            return
+        r = p.add_run()
+        r.text = text
+        r.font.size, r.font.bold, r.font.name = Pt(size), bold, v.font_family or None
+        if color is not None:
+            r.font.color.rgb = color
+
+    for k, text in enumerate(v.insights):
+        text = re.sub(r" ([\u2014\u2013]) ", "\u00a0\\1 ", text)   # тире не начинает строку: «— 2 из 9» читалось бы
+        p = tf.paragraphs[0] if k == 0 else tf.add_paragraph()   # как новый тезис
+        p.space_after = Pt(size * 0.9)
+        add(p, "— ", True, accent)
+        pos = 0
+        for m in _KEY_NUM.finditer(text):
+            num = m.group().rstrip(" \u00a0\u202f")
+            if not re.search(r"\d", num) or re.fullmatch(r"(?:19|20)\d\d", num.strip()):
+                continue                              # год — не цифра вывода
+            add(p, text[pos:m.start()], False, plain)
+            add(p, num, True, accent)
+            pos = m.start() + len(num)
+        add(p, text[pos:], False, plain)
+
+
 def _add_chart(slide, v: VisualFill, x, y, w, h):
     spec = v.chart
-    data = CategoryChartData(number_format=spec.number_format)
-    data.categories = spec.categories
-    for s in spec.series:
-        data.add_series(s.name, s.values)
+    if spec.chart_type == "scatter":
+        data = XyChartData()
+        ser = data.add_series(spec.series[0].name if spec.series else "")
+        for xv, yv in zip(spec.x_values, spec.series[0].values if spec.series else []):
+            ser.add_data_point(xv, yv)
+    else:
+        data = CategoryChartData(number_format=spec.number_format)
+        data.categories = spec.categories
+        for s in spec.series:
+            data.add_series(s.name, s.values)
     frame = slide.shapes.add_chart(_CHART_TYPES[spec.chart_type], x, y, w, h, data)
     chart = frame.chart
     chart.has_title = False            # иначе PowerPoint подставит имя единственной серии как заголовок
@@ -543,12 +689,30 @@ def _add_chart(slide, v: VisualFill, x, y, w, h):
                 ser.format.line.color.rgb = c
                 ser.format.line.width = Pt(2.5)
                 ser.smooth = False
+            elif spec.chart_type == "scatter":
+                ser.format.line.fill.background()        # только точки, без линий между ними
+                ser.marker.style = 8                     # круг
+                ser.marker.size = 7
+                ser.marker.format.fill.solid()
+                ser.marker.format.fill.fore_color.rgb = c
+                ser.marker.format.line.fill.background()
             else:
                 ser.format.fill.solid()
                 ser.format.fill.fore_color.rgb = c
+        if spec.point_colors and len(spec.series) == 1 and spec.chart_type in ("column", "bar"):
+            for i, pt in enumerate(plot.series[0].points):   # категории из заголовка — акцентом, прочие приглушены
+                c = _rgb(spec.point_colors[i % len(spec.point_colors)])
+                if c is not None:
+                    pt.format.fill.solid()
+                    pt.format.fill.fore_color.rgb = c
         if spec.chart_type in ("column", "bar"):
             plot.gap_width = 60
             plot.overlap = -10 if len(spec.series) > 1 else 0
+        elif spec.chart_type == "histogram":     # корзины вплотную — это распределение, а не категории
+            plot.gap_width = 6
+        elif spec.chart_type in ("column_stacked", "bar_stacked"):
+            plot.gap_width = 55
+            plot.overlap = 100
         grid = _rgb(v.grid_color)
         va, ca = chart.value_axis, chart.category_axis
         for ax in (va, ca):
@@ -579,8 +743,11 @@ def _add_chart(slide, v: VisualFill, x, y, w, h):
             dl.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
         dl.number_format = spec.number_format
         dl.number_format_is_linked = spec.number_format == "General"
-        if spec.chart_type in ("column", "bar"):
+        if spec.chart_type in ("column", "bar", "histogram"):
             dl.position = XL_LABEL_POSITION.OUTSIDE_END
+        elif spec.chart_type in ("column_stacked", "bar_stacked"):
+            dl.position = XL_LABEL_POSITION.CENTER
+            dl.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
         elif spec.chart_type == "line":
             dl.position = XL_LABEL_POSITION.ABOVE
     # прозрачный фон области графика — лежит на фоне слайда шаблона
@@ -654,7 +821,37 @@ def _add_table(slide, v: VisualFill, x, y, w, h):
     return frame
 
 
-def _fill_template_table(frame_el, v: VisualFill, W: int, H: int) -> None:
+def _col_widths(t, ncols: int, total_w: int, base_pt: float) -> tuple[list[int], float]:
+    """Ширина колонок по содержимому при кегле образца; не помещается — кегль ячеек меньше (не ниже 10 pt):
+    «2 060» в узкой колонке переносилось в столбик. Заголовок колонки — по самому длинному слову (он переносится)."""
+    chars = []
+    for c in range(ncols):
+        head = max((len(w) for w in str(t.columns[c]).split()), default=1)
+        cells = max((len(str(r[c])) for r in t.rows if c < len(r)), default=1)
+        chars.append(max(head, cells, 3))
+    total_in = total_w / 914400
+    pt = base_pt
+    def need(size: float) -> list[float]:      # 0.22″ — поля ячейки
+        return [n * size * 0.56 / 72 + 0.22 for n in chars]
+
+    while sum(need(pt)) > total_in and pt > 10:
+        pt -= 1
+    widths = need(pt)
+    k = total_w / sum(widths)
+    return [int(w * k) for w in widths], pt
+
+
+def _table_box(frame_el) -> tuple[int, int, int, int]:
+    """Рамка таблицы образца после заполнения: ширина — по колонкам, высота — по строкам."""
+    xf = _xfrm(frame_el)
+    off, ext = xf.find(q("a:off")), xf.find(q("a:ext"))
+    tbl = frame_el.find(".//" + q("a:tbl"))
+    w = sum(int(g.get("w", 0)) for g in tbl.iter(q("a:gridCol"))) or int(ext.get("cx"))
+    h = sum(int(tr.get("h", 0)) for tr in tbl.iter(q("a:tr"))) or int(ext.get("cy"))
+    return int(off.get("x")), int(off.get("y")), w, min(h, int(ext.get("cy")))
+
+
+def _fill_template_table(frame_el, v: VisualFill, W: int, H: int, reserve: int = 0) -> None:
     """Нативная таблица образца: строки клонируются со стилем шапки/тела, колонки подгоняются под данные."""
     t = v.table
     tbl = frame_el.find(".//" + q("a:tbl"))
@@ -666,17 +863,26 @@ def _fill_template_table(frame_el, v: VisualFill, W: int, H: int) -> None:
     body_tpls = trs[1:3] or trs[:1]
     ncols = len(t.columns)
     gcols = grid.findall(q("a:gridCol"))
-    total_w = sum(int(g.get("w", 0)) for g in gcols)
+    total_w = int(v.box.w * W)                   # зона таблицы из разбора: ширина по колонкам, в полях слайда
+    xf0 = frame_el.find(q("p:xfrm"))
+    if xf0 is not None:
+        xf0.find(q("a:off")).set("x", str(int(v.box.x * W)))
+        xf0.find(q("a:off")).set("y", str(int(v.box.y * H)))   # зона из плана: таблица не заходит под заголовок
+        xf0.find(q("a:ext")).set("cx", str(total_w))   # рамка = колонки: HTML и PowerPoint рисуют одинаково
     for g in gcols:
         grid.remove(g)
-    for _ in range(ncols):
+    sizes = [int(r.get("sz")) / 100 for tr in body_tpls for r in tr.iter(q("a:rPr")) if r.get("sz")]
+    base_pt = max(sizes) if sizes else (v.font_size or 14)      # кегль ячеек тела (у шапки свой)
+    widths, cell_pt = _col_widths(t, ncols, total_w, base_pt)
+    cell_pt = cell_pt if cell_pt < base_pt else None
+    for w in widths:                          # ширина по содержимому: «2 060» не переносится, названиям — место
         g = copy.deepcopy(gcols[0])
-        g.set("w", str(int(total_w / ncols)))
+        g.set("w", str(w))
         grid.append(g)
     for tr in trs:
         tbl.remove(tr)
 
-    def make_row(tpl, values: list[str]):
+    def make_row(tpl, values: list[str], size_pt: float | None = None):
         tr = copy.deepcopy(tpl)
         tcs = tr.findall(q("a:tc"))
         for tc in tcs:
@@ -696,7 +902,7 @@ def _fill_template_table(frame_el, v: VisualFill, W: int, H: int) -> None:
             for c in runs:
                 p.remove(c)
             end = p.find(q("a:endParaRPr"))
-            _insert(p, _prep_run(rt if rt is not None else _blank_run(p), str(val), None), end)
+            _insert(p, _prep_run(rt if rt is not None else _blank_run(p), str(val), size_pt), end)
             txb.append(p)
             tr.append(tc)
         return tr
@@ -704,11 +910,11 @@ def _fill_template_table(frame_el, v: VisualFill, W: int, H: int) -> None:
     tbl.append(make_row(head_tpl, [str(c) for c in t.columns]))
     for i, row in enumerate(t.rows):
         vals = [str(row[c]) if c < len(row) else "" for c in range(ncols)]
-        tbl.append(make_row(body_tpls[i % len(body_tpls)], vals))
+        tbl.append(make_row(body_tpls[i % len(body_tpls)], vals, cell_pt))
     # высота рамки = сумма строк, но не больше места под таблицу
     heights = [int(tr.get("h", 0)) for tr in tbl.findall(q("a:tr"))]
     xf = frame_el.find(q("p:xfrm"))
-    limit = int(v.box.h * H)
+    limit = int(v.box.h * H) - reserve           # reserve — место под строку «Источник: …»
     if sum(heights) > limit and heights:
         k = limit / sum(heights)
         for tr in tbl.findall(q("a:tr")):

@@ -1,0 +1,25 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "deckgen",
+      "runtimeExecutable": ".venv/Scripts/deckgen.exe",
+      "runtimeArgs": ["serve"],
+      "env": { "PYTHONIOENCODING": "utf-8" },
+      "port": 18080
+    },
+    {
+      "name": "deckgen-offline",
+      "runtimeExecutable": ".venv/Scripts/deckgen.exe",
+      "runtimeArgs": ["serve"],
+      "env": { "LLM_PROVIDER": "offline", "VLM_PROVIDER": "offline", "PYTHONIOENCODING": "utf-8" },
+      "port": 18080
+    },
+    {
+      "name": "runs-static",
+      "runtimeExecutable": "E:/programming/deckgen/.venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "http.server", "18090", "--bind", "127.0.0.1", "--directory", "E:/programming/deckgen/data/outputs/runs"],
+      "port": 18090
+    }
+  ]
+}

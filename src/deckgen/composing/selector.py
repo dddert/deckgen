@@ -37,12 +37,17 @@ def select_slides(slides: list[OutlineSlide], tm: TemplateModel, v: Variant, ima
     return out
 
 
+def _charted(s: OutlineSlide) -> bool:
+    """Слайду нужно место под график/таблицу (карточки ключевых показателей — нет)."""
+    return s.viz is not None and (s.viz.kind != "cards" or s.kind != SlideKind.factoids)
+
+
 def score(t: TemplateSlide, s: OutlineSlide, v: Variant, used: Counter, prev: int | None,
           images_available: bool, content_dark: bool) -> float:
     chain = [s.kind, *FALLBACK.get(s.kind, [])]
     if t.kind in chain:
         sc = 6.0 - 1.5 * chain.index(t.kind)
-    elif s.viz is not None and t.visual is not None and t.kind in (SlideKind.text, SlideKind.section, SlideKind.two_columns,
+    elif _charted(s) and t.visual is not None and t.kind in (SlideKind.text, SlideKind.section, SlideKind.two_columns,
                                                                    SlideKind.image, SlideKind.other):
         sc = 1.5                               # любой образец с местом под график годится для данных
     else:
@@ -50,6 +55,8 @@ def score(t: TemplateSlide, s: OutlineSlide, v: Variant, used: Counter, prev: in
     if t.layout_photos:                        # демо-фото в макете не заменить: контентный образец почти не берём;
         sc -= 2.0 if t.kind in (SlideKind.title, SlideKind.section, SlideKind.thanks) else 8.0   # на титуле это обычно фон бренда
     need = s.n_items
+    if need and s.points and not _charted(s):   # карточек не больше, чем тезисов: 2×2 под один тезис — пустые рамки
+        need = min(need, len(s.points))
     if t.n_items and need:
         if t.n_items == need:
             sc += 3.0
@@ -62,7 +69,7 @@ def score(t: TemplateSlide, s: OutlineSlide, v: Variant, used: Counter, prev: in
         sc -= 0.5 if bullets else 2.0
     elif t.n_items and not need:
         sc -= 0.8 * t.n_items
-    if s.viz is not None:
+    if _charted(s):
         if t.visual is None:
             sc -= 6.0
         else:
@@ -80,10 +87,19 @@ def score(t: TemplateSlide, s: OutlineSlide, v: Variant, used: Counter, prev: in
     if any(p.role == PictureRole.chart_example for p in t.pictures) and s.viz is None:
         sc -= 4.0
     need_chars = sum(len(p) for p in s.points) + len(s.message) // 2
-    if need_chars and t.text_capacity:
-        ratio = t.text_capacity * v.text_ratio / max(40, need_chars)
-        sc += -2.0 if ratio < 0.5 else -1.0 if ratio > 6 else 0.5
+    if s.points and not _charted(s) and not any(x.role == SlotRole.bullets for x in t.texts):
+        places = t.n_items or sum(1 for x in t.texts if x.role in (SlotRole.body, SlotRole.subtitle, SlotRole.heading,
+                                                                     SlotRole.caption, SlotRole.label))
+        if len(s.points) > places:             # два решения, а в образце одна кнопка — второе потеряется
+            sc -= 6.0 * (len(s.points) - places)   # потеря содержания хуже «чужого» типа образца
     title_slot = next((x for x in t.texts if x.role == SlotRole.title), None)
+    body_cap = t.text_capacity - (title_slot.max_chars if title_slot else 0)    # пункты пишутся не в заголовок
+    if s.kind not in (SlideKind.team, SlideKind.title, SlideKind.thanks, SlideKind.qa):   # «Имя Спикера» — не место для тезисов
+        body_cap -= sum(x.max_chars for x in t.texts if x.role == SlotRole.name)
+    if need_chars and t.text_capacity:
+        ratio = max(0, body_cap) * v.text_ratio / max(40, need_chars)
+        # образец, куда влезает четверть текста, хуже «чужого» типа: текст обрежется до обрывков («Дорожная», «План»)
+        sc += -2.0 - 6.0 * (0.5 - ratio) / 0.5 if ratio < 0.5 else -1.0 if ratio > 6 else 0.5
     if title_slot is not None and s.title:
         cap = title_slot.max_chars
         if len(s.title) > cap * 1.1:

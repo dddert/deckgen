@@ -56,14 +56,59 @@ docker compose up -d --build
 
 Данные (веса, результаты) лежат в `DECKGEN_DATA_DIR` (по умолчанию `./.deckgen`). Очистка: `docker compose down`.
 
+## Вариант 3: кластер КУБИТ (GitLab → приложение в пространстве u-<логин>)
+
+Образ собирает kaniko на раннере кластера, задание `deploy` применяет `k8s/app.yaml`. Оба задания — только в
+ветке по умолчанию (`main`). Адрес: `https://<APP_NAME>-<логин>.kubit.internal` (по умолчанию `deckgen-<логин>`).
+
+Один раз:
+
+1. Портал → ML → «Приложения из GitLab»: имя приложения (например `deckgen`), «Подключить проект GitLab».
+2. GitLab → Settings → CI/CD → Variables — из портала: `KUBE_NAMESPACE` (Variable), `KUBE_TOKEN` (Variable,
+   Masked, Protected), `KUBE_CA` (File). Свои:
+
+   | переменная | флаги | значение |
+   |---|---|---|
+   | `APP_NAME` | — | имя из портала, если не `deckgen` |
+   | `LLM_BASE_URL` | — | адрес сервера инференса с `/v1`; пусто — работа без модели (эвристика) |
+   | `LLM_SERVED_NAME` | — | имя модели у провайдера |
+   | `LLM_API_KEY` | Masked, Protected | ключ |
+   | `LLM_PROJECT_ID` | Masked, Protected | заголовок `Project-ID` (если нужен провайдеру) |
+   | `VLM_BASE_URL`, `VLM_SERVED_NAME` | — | только если VLM отдельная, иначе берутся значения LLM |
+
+3. GitLab → Settings → Repository → Deploy tokens: токен с именем ровно `gitlab-deploy-token`, право
+   `read_registry` (по нему кластер скачивает образ).
+4. Влить изменения в `main` — конвейер соберёт образ (~10–15 мин: LibreOffice и сборка UI) и развернёт приложение.
+
+Требования пространства (Pod Security restricted) учтены: контейнер работает от пользователя 1000, без привилегий,
+`seccompProfile: RuntimeDefault`. Результаты, загрузки и кэш разбора шаблонов — на томе `<APP_NAME>-data`
+(5 ГБ, `zfs-retain`), `HOME` и профиль LibreOffice — во временном томе `/tmp`. Ключи в образ не попадают
+(`.dockerignore` исключает `.env`).
+
+Журналы — из терминала рабочего места ML с токеном проекта:
+`kubectl --server=https://kubernetes.default.svc --token="$KUBE_TOKEN" -n u-<логин> logs deploy/deckgen --tail=50`.
+
 ## Топ-10: инференс VK
 
 Меняются только адрес и ключ, модель та же (Qwen 3.8 27B), промпты и схемы переносятся как есть:
 
+Значения — в `.env` в корне проекта (`cp .env.example .env`): deckgen читает его сам, ключи не попадают в git и
+историю команд. Inference API организаторов требует заголовок `Project-ID`:
+
 ```bash
-export LLM_BASE_URL=https://<inference-vk>/v1 LLM_API_KEY=<ключ> LLM_SERVED_NAME=<имя модели у провайдера>
-export VLM_BASE_URL=$LLM_BASE_URL VLM_API_KEY=$LLM_API_KEY VLM_SERVED_NAME=$LLM_SERVED_NAME
+LLM_BASE_URL=https://<inference-vk>/v1
+LLM_API_KEY=<ключ>
+LLM_SERVED_NAME=<имя модели у провайдера>
+LLM_PROJECT_ID=<id проекта>
+VLM_BASE_URL=https://<inference-vk>/v1
+VLM_API_KEY=<ключ>
+VLM_SERVED_NAME=<имя модели у провайдера>
+VLM_PROJECT_ID=<id проекта>
 ```
+
+Другие заголовки — `config.yaml: llm.extra_headers` / `vlm.extra_headers`. Если сервер отказал (401/403, сеть),
+причина видна в журнале и в `run.json: notes`, а колода собирается эвристиками. Отсутствие `GET /models` у
+провайдера (404/405) отказом не считается.
 
 Если провайдер не поддерживает `response_format: json_schema`, выставьте `DECKGEN__LLM__STRUCTURED_OUTPUT=false`:
 останется валидация pydantic с повтором.

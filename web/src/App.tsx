@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, Example, Health, Job, RunView, Template, TemplateSummary, waitJob } from "./api";
+import { api, BrandView, Example, Health, Job, RunView, Template, TemplateSummary, waitJob } from "./api";
+import { BrandPicker } from "./Brand";
 import { Results } from "./Results";
 
 const PURPOSES: Record<string, string> = {
@@ -29,6 +30,8 @@ export function App() {
   const [slides, setSlides] = useState(12);
   const [files, setFiles] = useState<File[]>([]);
   const [example, setExample] = useState("");
+  const [brand, setBrand] = useState<BrandView | null>(null);
+  const [brandPriority, setBrandPriority] = useState<"brand" | "template">("brand");
   const [runJob, setRunJob] = useState<Job | null>(null);
   const [run, setRun] = useState<RunView | null>(null);
   const [error, setError] = useState("");
@@ -86,6 +89,10 @@ export function App() {
     fd.append("purpose", purpose);
     fd.append("slides", String(slides));
     if (example) fd.append("example", example);
+    if (brand) {
+      fd.append("brand_id", brand.id);
+      fd.append("brand_priority", brandPriority);
+    }
     files.forEach((f) => fd.append("files", f));
     try {
       const { job_id } = await api.createRun(fd);
@@ -185,8 +192,10 @@ export function App() {
         )}
       </section>
 
+      <BrandPicker value={brand} onChange={setBrand} priority={brandPriority} onPriority={setBrandPriority} onError={setError} />
+
       <section className="card">
-        <h2>2. Содержание</h2>
+        <h2>3. Содержание</h2>
         <div className="grid2">
           <div>
             <label>
@@ -229,8 +238,8 @@ export function App() {
               <input type="range" min={6} max={20} value={slides} onChange={(e) => setSlides(+e.target.value)} />
             </label>
             <label>
-              Материалы (csv, xlsx, md, txt, docx, pdf, картинки)
-              <input type="file" multiple accept=".csv,.xlsx,.md,.txt,.docx,.pdf,.png,.jpg,.jpeg"
+              Материалы и данные (csv, tsv, xlsx, json, md, txt, docx, pdf, картинки)
+              <input type="file" multiple accept=".csv,.tsv,.xlsx,.xls,.json,.md,.txt,.docx,.pdf,.png,.jpg,.jpeg"
                 onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
             </label>
             {files.length > 0 && <p className="muted small">{files.map((f) => f.name).join(", ")}</p>}
@@ -243,7 +252,7 @@ export function App() {
 
       {runJob && !run && (
         <section className="card">
-          <h2>3. Генерация</h2>
+          <h2>4. Генерация</h2>
           <div className="progress">
             <div style={{ width: `${Math.round(runJob.progress * 100)}%` }} />
           </div>

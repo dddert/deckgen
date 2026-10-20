@@ -70,8 +70,9 @@ class _Unit:
 def analyze_slide(rs: RSlide, measurer: TextMeasurer, slide_w_in: float, slide_h_in: float,
                   logo_media: set[str], max_shapes: int = 70, photos: set[str] | None = None,
                   layout_decor: list[RShape] | None = None, virtual: bool = False,
-                  photo_like: set[str] | None = None, reader: PresentationReader | None = None) -> TemplateSlide:
-    photos = photos or set()
+                  photo_like: set[str] | None = None, reader: PresentationReader | None = None,
+                  content_media: set[str] | None = None) -> TemplateSlide:
+    photos = (photos or set()) | (content_media or set())   # скриншоты, мокапы, текст картинкой — тоже демо-контент
     all_decor = [d for d in (layout_decor or []) if d.box.visible() and d.kind != "grp"]
     layout_decor = [d for d in all_decor if d.box.area < 0.45]
     shapes = [s for s in rs.shapes if s.box.visible()]
@@ -122,6 +123,11 @@ def analyze_slide(rs: RSlide, measurer: TextMeasurer, slide_w_in: float, slide_h
     chart_boxes = [p.box for p in ts.pictures if p.role == PictureRole.chart_example]
     chart_ids = {p.shape_id for p in ts.pictures if p.role == PictureRole.chart_example}
     in_chart = {s.id for s in text_shapes if any(b.contains_point(s.box.cx, s.box.cy) for b in chart_boxes)}
+    if chart_boxes:                            # легенда примера графика («● DAU ● MAU») — уходит вместе с ним:
+        legend = [s for s in text_shapes       # у нашего графика своя легенда, а в чужую писатель вписал бы цифры
+                  if s.box.area < 0.003 and len(s.text.strip()) <= 12 and not re.search(r"\d", s.text) and s.parent
+                  and any(o.parent == s.parent and o.kind == "sp" and not o.text.strip() for o in shapes)]
+        in_chart |= {s.id for s in legend} | {s.parent for s in legend}
 
     # ---- 3. повторяющиеся элементы
     title_shape = _pick_title([s for s in text_shapes if s.id not in in_chart])
@@ -142,6 +148,7 @@ def analyze_slide(rs: RSlide, measurer: TextMeasurer, slide_w_in: float, slide_h
                      occ=(shapes, all_decor, reader, ts.bg_color) if reader is not None else None)
         ts.texts.append(slot)
     _mark_ordinals(ts.texts, items, by_id)
+    _title_clear_of_columns(ts)
 
     ts.items = items
     ts.layout_photos = any(d.kind == "pic" and (d.image_part in photos or d.image_part in (photo_like or set()))
@@ -158,6 +165,12 @@ def analyze_slide(rs: RSlide, measurer: TextMeasurer, slide_w_in: float, slide_h
     ts.density = "low" if ts.text_capacity < 220 else "high" if ts.text_capacity > 700 else "medium"
     ts.kind, ts.confidence, ts.name = _classify(rs, ts, title_shape, slide_text, virtual)
     ts.usable, ts.reason = _usable(shapes, ts, max_shapes)
+    if ts.usable and content_media and ts.kind != SlideKind.image:
+        # «Продуктовый портфель»: тексты и скриншоты зашиты в картинки карточек — без них остаются пустые карточки.
+        # Макет под картинки (экраны в телефонах) не трогаем: туда встанут материалы пользователя.
+        demo = [s for s in shapes if s.image_part in content_media and 0.03 < s.box.area < 0.2]
+        if len(demo) >= 2:
+            ts.usable, ts.reason = False, "демо-контент картинками (текст/скриншоты в изображениях)"
     return ts
 
 
@@ -629,8 +642,8 @@ def _picture_role(s: RShape, logo_media: set[str], slide_text: str, chart_slide:
         return PictureRole.logo
     if chart_slide and 0.05 < s.box.area < 0.8:
         return PictureRole.chart_example
-    if s.image_part in photos and 0.04 < s.box.area < 0.8:
-        return PictureRole.photo               # фото на полслайда — демо-контент, а не фон
+    if s.image_part in photos and 0.03 < s.box.area < 0.8:
+        return PictureRole.photo               # фото, скриншот на полслайда — демо-контент, а не фон и не декор
     if s.box.area > 0.45:
         return PictureRole.background
     if s.ph_type == "pic":
@@ -644,13 +657,47 @@ def _picture_role(s: RShape, logo_media: set[str], slide_text: str, chart_slide:
     return PictureRole.decor
 
 
+def _title_clear_of_columns(ts: TemplateSlide) -> None:
+    """Заголовок не заходит на колонку справа, которая начинается на его высоте: в образце заголовок был
+    коротким («Оформление диаграмм»), а вывод на всю ширину лёг бы поверх колонки текста."""
+    title = next((x for x in ts.texts if x.role == SlotRole.title), None)
+    if title is None:
+        return
+    tb = title.box
+    right = [x.box.x for x in ts.texts if x is not title and x.box.x > tb.x + tb.w * 0.4 and x.box.x < tb.x2
+             and x.box.y < tb.y2 and x.box.y2 > tb.y and x.box.area > 0.02]
+    if not right:
+        return
+    w = min(right) - 0.015 - tb.x
+    if w < tb.w * 0.4:
+        return
+    k = w / tb.w
+    title.box = tb.moved(w=w)
+    for attr in ("text_box", "grow_box", "wide_box"):
+        b = getattr(title, attr, None)
+        if b is not None and b.x2 > tb.x + w:
+            setattr(title, attr, b.moved(w=max(0.01, tb.x + w - b.x)))
+    title.max_chars = max(8, int(title.max_chars * k))
+    title.limited = True
+
+
+def _inside_margins(box, ts: TemplateSlide):
+    """Таблица от края до края слайда — в поля по заголовку: текст ячеек не упирается в обрез."""
+    title = next((x for x in ts.texts if x.role == SlotRole.title), None)
+    if title is None or title.box.x < 0.01:
+        return box
+    m = title.box.x
+    x0, x1 = max(box.x, m), min(box.x2, 1 - m)
+    return box if x1 - x0 < 0.2 or (x0 == box.x and x1 == box.x2) else box.moved(x=x0, w=x1 - x0)
+
+
 def _visual_area(shapes: list[RShape], ts: TemplateSlide, media, in_chart: set[str]) -> VisualArea | None:
     for s in shapes:
         if s.kind == "frame" and s.chart_part:
             return VisualArea(box=s.box, replace_ids=[s.id], source="chart")
     for s in shapes:
         if s.kind == "frame" and s.table:
-            return VisualArea(box=s.box, table_shape_id=s.id, source="table")
+            return VisualArea(box=_inside_margins(s.box, ts), table_shape_id=s.id, source="table")
     ex = [p for p in ts.pictures if p.role == PictureRole.chart_example]
     if ex:
         return VisualArea(box=_union([p.box for p in ex]), replace_ids=[p.shape_id for p in ex] + sorted(in_chart),

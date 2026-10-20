@@ -13,14 +13,22 @@ import os
 import re
 from pathlib import Path
 
+ASSET_FONTS = Path(__file__).resolve().parents[3] / "assets" / "fonts"   # OFL-гарнитуры из scripts/fetch_fonts.py
 _SEARCH_DIRS = [
-    Path(__file__).resolve().parents[3] / "assets" / "fonts",
+    ASSET_FONTS,
     Path.home() / ".fonts", Path.home() / ".local/share/fonts", Path("/usr/share/fonts"), Path("/usr/local/share/fonts"),
     Path.home() / "Library/Fonts", Path("/Library/Fonts"), Path("/System/Library/Fonts"),
     Path("/System/Library/Fonts/Supplemental"),
+    Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts",
+    Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "Microsoft/Windows/Fonts",
 ]
 _PROXIES = ["Arial", "LiberationSans", "Liberation Sans", "DejaVuSans", "Helvetica", "NotoSans", "Roboto"]
 PROXY_WIDTH_PAD = 1.06      # запас, когда меряем не родным шрифтом
+
+
+# хвост имени файла после гарнитуры: только начертание («PlayBold», «arialbd»), иначе «Play» найдёт «Playbill»
+_STYLE_TAIL = re.compile(r"(?:thin|extralight|light|regular|book|medium|semibold|demibold|extrabold|bold|bd|black|heavy"
+                         r"|italic|oblique|it|variablefont|wght|[biz]|\d)*")
 
 
 def _norm(s: str) -> str:
@@ -46,11 +54,12 @@ def find_font_file(family: str, bold: bool = False) -> Path | None:
     fam = _norm(family)
     if not fam:
         return None
-    want = [fam + "bold", fam + "semibold", fam + "medium", fam] if bold else [fam + "regular", fam, fam + "book", fam + "medium"]
+    want = ([fam + "bold", fam + "bd", fam + "b", fam + "semibold", fam + "medium", fam] if bold
+            else [fam + "regular", fam, fam + "book", fam + "medium"])
     for w in want:
         if w in idx:
             return idx[w][0]
-    cands = [(k, v) for k, v in idx.items() if k.startswith(fam)]
+    cands = [(k, v) for k, v in idx.items() if k.startswith(fam) and _STYLE_TAIL.fullmatch(k[len(fam):])]
     if cands:
         cands.sort(key=lambda kv: (("bold" in kv[0]) != bold, len(kv[0])))
         return cands[0][1][0]
@@ -110,7 +119,7 @@ class TextMeasurer:
         n = 0
         space = self.width_in(" ", family, size_pt, bold)
         for para in text.split("\n"):
-            words = para.split()
+            words = _words(para)
             if not words:
                 n += 1
                 continue
@@ -129,6 +138,21 @@ class TextMeasurer:
                     cur -= box_w_in
             n += count
         return max(1, n)
+
+    def wrap(self, para: str, family: str, size_pt: float, box_w_in: float, bold: bool = False) -> list[str]:
+        """Строки одного абзаца при переносе по словам (как lines(), но с текстом строк — для висячих слов и длины строки)."""
+        space = self.width_in(" ", family, size_pt, bold)
+        out: list[list[str]] = []
+        cur = 0.0
+        for w in _words(para):
+            ww = self.width_in(w, family, size_pt, bold)
+            if out and cur + space + ww <= box_w_in:
+                out[-1].append(w)
+                cur += space + ww
+            else:
+                out.append([w])
+                cur = ww
+        return [" ".join(line) for line in out]
 
     def longest_word_fits(self, text: str, family: str, size_pt: float, box_w_in: float, bold: bool = False) -> bool:
         words = text.split()
@@ -150,6 +174,11 @@ class TextMeasurer:
         per_char = self.width_in(sample, family, size_pt, bold) / len(sample)
         per_line = max(3, int(box_w_in / per_char * 0.92))       # 8% — потери на переносах по словам
         return per_line * lines, lines
+
+
+def _words(para: str) -> list[str]:
+    # неразрывный пробел (U+00A0) склеивает слова: «на треть» не разрывается и меряется одним куском
+    return re.findall(r"[^ \t]+", para)
 
 
 def _char_em(c: str) -> float:

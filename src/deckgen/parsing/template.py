@@ -16,7 +16,7 @@ from .analyzer import analyze_slide
 from .design import extract_design, font_usage
 from .fonts import TextMeasurer, find_font_file
 
-PARSER_VERSION = "4.4"
+PARSER_VERSION = "4.8"   # 4.8: таблица по колонкам и в полях; легенда примера графика; заголовок не заходит на колонку
 
 Classifier = Callable[[list[TemplateSlide], list[Path]], list[TemplateSlide]]
 Renderer = Callable[[Path, Path], list[Path]]
@@ -82,10 +82,11 @@ def parse_template(path: str | Path, cache_root: Path, *, use_cache: bool = True
     logos = _logo_media(rslides)
     photos = _photo_media(reader)
     photo_like = _photo_media(reader, allow_alpha=True)        # только для штрафа образцам с фото в макете
+    content = _content_media(reader)                            # скриншоты/мокапы/текст картинкой
     n_real = _n_slides(source) if path != source else len(rslides)
     tslides = [analyze_slide(rs, measurer, reader.slide_w_in, reader.slide_h_in, logos, max_shapes, photos,
                              reader.read_decor(rs.index), virtual=rs.index >= n_real, photo_like=photo_like,
-                             reader=reader)
+                             reader=reader, content_media=content)
                for rs in rslides]
     _mark_duplicates(tslides, rslides)
 
@@ -161,6 +162,51 @@ def _photo_media(reader: PresentationReader, allow_alpha: bool = False) -> set[s
                     out.add(name.lstrip("/"))
         except Exception:  # noqa: BLE001
             continue
+    return out
+
+
+def content_score(blob: bytes) -> tuple[float, float] | None:
+    """(доля резких перепадов, средняя яркость) картинки, положенной на белый, при ширине 400 px.
+    Интерфейс и текст — много мелких резких перепадов; 3D-декор, градиенты, свечения — гладкие."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+    with Image.open(io.BytesIO(blob)) as im:
+        rgba = im.convert("RGBA")
+    w, h = rgba.size
+    if max(w, h) < 160:                        # иконки: чёткий контур — не демо-контент
+        return None
+    k = 400 / max(w, h)
+    if k < 1:
+        rgba = rgba.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS)
+    a = np.asarray(rgba).astype(np.float32)
+    al = a[..., 3:] / 255.0
+    g = (a[..., :3] * al + 255 * (1 - al)) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    if min(g.shape) < 16:
+        return None
+    lap = np.abs(4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:])
+    return float((lap > 80).mean()), float(g.mean())
+
+
+CONTENT_EDGES, CONTENT_MIN_LIGHT = 0.03, 80.0   # подобрано по трём шаблонам датасета: демо ≥ 0,045, декор ≤ 0,017;
+                                                # тёмный паттерн из полос (яркость 24) — декор, мокап на фото (110) — демо
+
+
+def _content_media(reader: PresentationReader) -> set[str]:
+    """Картинки-содержимое примера: скриншоты интерфейсов, мокапы устройств, текст, зашитый в изображение.
+    В колоду они не попадают: такое место — под материалы пользователя или удаляется."""
+    out = set()
+    for part in reader.prs.part.package.iter_parts():
+        name = str(part.partname)
+        if not name.startswith("/ppt/media/") or not name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            continue
+        try:
+            sc = content_score(part.blob)
+        except Exception:  # noqa: BLE001
+            continue
+        if sc and sc[0] >= CONTENT_EDGES and sc[1] >= CONTENT_MIN_LIGHT:
+            out.add(name.lstrip("/"))
     return out
 
 

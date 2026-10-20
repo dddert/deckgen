@@ -1,0 +1,20 @@
+# В образ не попадают секреты, результаты прогонов и локальные окружения
+.env
+.env.*
+!.env.example
+.git
+.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.deckgen/
+data/outputs/
+web/node_modules/
+web/dist/
+docs/renders/
+.ipynb_checkpoints/
+.claude/
+CHECKLIST.md
+MR_*.md

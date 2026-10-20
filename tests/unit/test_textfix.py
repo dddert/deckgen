@@ -79,7 +79,9 @@ def test_ordinal_text_follows_demo_format():
 def test_table_title_is_russian():
     t = _table("adoption_by_month", [["Месяц", "Активные пользователи"], ["Янв", "10"]])
     assert t.title == "Активные пользователи"
-    assert _table("выручка", [["Месяц", "Сумма"]]).title == "выручка"
+    assert _table("выручка", [["Месяц", "Сумма"], ["Янв", "5"]]).title == "выручка"
+    assert _table("regions_регионы", [["Регион", "Клиенты"], ["Юг", "64"]]).title == "Клиенты"   # смесь имени и листа
+    assert _table("пусто", [["Месяц", "Сумма"]]) is None                 # одни заголовки — не таблица
 
 
 def test_proofread_accepts_only_safe_corrections(settings):

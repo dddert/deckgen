@@ -374,6 +374,71 @@ def renumber_ordinals(plan, f, c) -> bool:
     return changed
 
 
+NBSP = chr(0xA0)          # неразрывный пробел
+_CYRILLIC = re.compile(r"[а-яёА-ЯЁ]")
+
+
+def _pair_fits(ps, tf, pair: str, c) -> bool:
+    """Два слова, склеенные неразрывным пробелом, помещаются в строку рамки при её кегле."""
+    from ..parsing.fonts import TextMeasurer
+    if c.tm is None:                            # без шаблона мерить нечем — склеиваем, как раньше
+        return True
+    d = c.tm.design
+    slot = c.tm.slides[ps.template_slide].slot(tf.shape_id)
+    if slot is None:
+        return True
+    box = tf.fit_box or slot.box
+    size = tf.size_pt or slot.size_pt
+    return TextMeasurer(d.font_files).width_in(pair, slot.family, size, slot.bold) <= box.w * d.slide_w_in * 0.98
+
+
+@fix("nbsp_widow")
+def nbsp_widow(plan, f, c) -> bool:
+    """Висячее слово (layout.widow): неразрывный пробел перед последним словом абзаца — оно уходит на строку вместе
+    с предыдущим. Текст и цифры не меняются."""
+    ps = _slide(plan, f)
+    tf = _tf(ps, f.shape_id) if ps else None
+    word = f.evidence.get("word")
+    if tf is None or not word:
+        return False
+    order = list(range(len(tf.paragraphs)))
+    pi = f.evidence.get("paragraph")
+    if isinstance(pi, int) and 0 <= pi < len(order):
+        order.insert(0, order.pop(pi))
+    for i in order:
+        p = tf.paragraphs[i].rstrip()
+        if p.endswith(word) and " " in p:
+            head, _, tail = p.rpartition(" ")
+            if not _pair_fits(ps, tf, head.rsplit(NBSP, 1)[-1].rsplit(" ", 1)[-1] + " " + tail, c):
+                return False                    # склейка шире рамки — слово разорвётся посередине, висячее лучше
+            tf.paragraphs[i] = head + NBSP + tail
+            if tf.role == SlotRole.title and i == 0:
+                ps.title = tf.paragraphs[0]
+            return True
+    return False
+
+
+@fix("decap")
+def decap(plan, f, c) -> bool:
+    """Капс (content.all_caps) -> обычный регистр с заглавной первой буквой. Аббревиатуры (ИИ, МФЦ) и латиница
+    (названия продуктов: VK, CRM, ASSISTANT) не трогаются."""
+    from .checks_typography import _is_caps
+    ps = _slide(plan, f)
+    tf = _tf(ps, f.shape_id) if ps else None
+    if tf is None:
+        return False
+    changed = False
+    for i, p in enumerate(tf.paragraphs):
+        if not _is_caps(p):
+            continue
+        low = re.sub(r"\w+", lambda m: m.group(0).lower() if len(m.group(0)) > 3 and _CYRILLIC.search(m.group(0)) else m.group(0), p)
+        low = re.sub(r"[A-Za-zА-Яа-яЁё]", lambda m: m.group(0).upper(), low, count=1)
+        tf.paragraphs[i], changed = low, True
+    if changed and tf.role == SlotRole.title:
+        ps.title = tf.paragraphs[0]
+    return changed
+
+
 def apply_fixes(plan: DeckPlan, findings: list[Finding], selected: set[str] | None, c: FixContext) -> list[str]:
     """selected — id замечаний, check_id или fix_id (None — все с fix_id). Возвращает id применённых замечаний."""
     done = []

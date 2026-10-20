@@ -18,12 +18,38 @@ _ENV_RE = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 
 def _expand(value: Any) -> Any:
     if isinstance(value, str):
-        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), m.group(2) or ""), value)
+        # как в shell: ${VAR:-x} берёт x и для пустой переменной (незаполненная строка «VAR=» в .env)
+        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1)) or m.group(2) or "", value)
     if isinstance(value, dict):
         return {k: _expand(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_expand(v) for v in value]
     return value
+
+
+def load_dotenv(path: str | Path | None = None) -> list[str]:
+    """KEY=value из .env в окружение (ключи и Project-ID инференса не попадают в git и в команды).
+    Уже заданные переменные не перезаписываются: окружение и docker compose главнее файла.
+    DECKGEN_ENV_FILE задаёт путь, пустое значение отключает загрузку."""
+    env_file = os.environ.get("DECKGEN_ENV_FILE", ".env") if path is None else str(path)
+    p = Path(env_file) if env_file else None
+    if p is None or not p.is_file():
+        return []
+    loaded = []
+    for line in p.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.removeprefix("export ").split("=", 1)
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        else:                                   # «KEY=   # пояснение» — пустое значение, как в docker compose
+            val = re.split(r"(?:^|\s)#", val, maxsplit=1)[0].rstrip()
+        if key and key not in os.environ:
+            os.environ[key] = val
+            loaded.append(key)
+    return loaded
 
 
 def _apply_overrides(raw: dict) -> dict:
@@ -48,10 +74,13 @@ class ModelEndpoint(BaseModel):
     max_tokens: int = 3000
     timeout_seconds: int = 120
     structured_output: bool = True
+    schema_in_prompt: bool = True      # JSON-схема и в тексте запроса: провайдер может игнорировать response_format
+    strict_schema: bool = False        # все поля схемы обязательные (строгий режим OpenAI; Yandex AI Studio иначе 400)
     max_concurrency: int = 16
     json_retries: int = 2
     fallback_to_offline: bool = True
     extra_body: dict = {}
+    extra_headers: dict = {}   # доп. заголовки каждого запроса (Inference API: Project-ID); пустые не шлются
 
 
 class T2ISettings(BaseModel):
@@ -85,6 +114,7 @@ class PromptSettings(BaseModel):
     image_prompt: str = "v1"
     rewrite: str = "v1"
     proofread: str = "v1"
+    insights: str = "v1"
 
 
 class ParsingSettings(BaseModel):
@@ -126,6 +156,13 @@ class ExportSettings(BaseModel):
     html_image_max_px: int = 1600
 
 
+class BrandSettings(BaseModel):
+    """Брендбук поверх шаблона. brand — при конфликте побеждает брендбук (по умолчанию, как в ТЗ второго этапа);
+    template — шаблон не меняется, брендбук только разбирается и попадает в отчёт."""
+    priority: str = "brand"
+    replace_logo: bool = True
+
+
 class ApiSettings(BaseModel):
     host: str = "127.0.0.1"
     port: int = 18080
@@ -141,12 +178,14 @@ class Settings(BaseModel):
     prompts: PromptSettings = PromptSettings()
     parsing: ParsingSettings = ParsingSettings()
     composing: ComposingSettings = ComposingSettings()
+    brand: BrandSettings = BrandSettings()
     audit: AuditSettings = AuditSettings()
     export: ExportSettings = ExportSettings()
     api: ApiSettings = ApiSettings()
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Settings":
-        path = Path(path or os.environ.get("DECKGEN_CONFIG", "config.yaml"))
+        load_dotenv()
+        path =Path(path or os.environ.get("DECKGEN_CONFIG", "config.yaml"))
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
         return cls.model_validate(_apply_overrides(_expand(raw or {})))

@@ -29,7 +29,9 @@ def test_prompts_carry_design_skill():
     from deckgen.prompts import PromptRegistry
     from deckgen.settings import Settings
     pr = PromptRegistry(Settings.load(ROOT / "config.yaml"))
-    assert pr.version("slide_writer") == "v3" and "visual_design/v1" in pr.skills_of("slide_writer")
+    assert pr.version("slide_writer") == "v4" and "visual_design/v1" in pr.skills_of("slide_writer")
+    assert "typography/v1" in pr.skills_of("slide_writer") and "typography/v1" in pr.skills_of("shorten")
+    assert "dataviz/v2" in pr.skills_of("skeleton")
     assert all("literacy/v1" in pr.skills_of(a) for a in ("slide_writer", "shorten", "rewrite", "proofread"))
     w = pr.render("slide_writer", deck_title="Т", purpose="sales", audience="", language="ru", tone="", position=1, total=3,
                   prev_title="—", next_title="—", kind="cards", title="Т", message="", points=[], facts=[], context="",
@@ -38,6 +40,7 @@ def test_prompts_carry_design_skill():
                   n_items=0)
     assert "как устроен хороший дизайн слайда" in w
     assert "грамотность и точность цифр" in w                  # скилл literacy подставлен
+    assert "типографика текста на слайде" in w                 # скилл typography (Impeccable typeset)
     assert "(s1)" in w and "\n- (s2)" in w                   # каждый слот — своей строкой
     a = pr.render("audit_semantic", slide_text="", kind="", language="", prev_title="", next_title="", facts=[])
     assert max(int(q) for q in re.findall(r"^(\d+)\. ", a, re.M)) == 14

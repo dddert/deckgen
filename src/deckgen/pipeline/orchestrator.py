@@ -18,7 +18,7 @@ from ..composing.composer import compose_variant
 from ..composing.variants import VARIANTS, apply_variant
 from ..images.provider import ImageProvider
 from ..llm.client import LLMClient, make_client
-from ..models import AuditReport, ContentPack, DeckPlan, Outline, TemplateModel
+from ..models import BrandBook, AuditReport, ContentPack, DeckPlan, Outline, TemplateModel
 from ..parsing.template import parse_template, template_id_of
 from ..planning.skeleton import build_outline
 from ..prompts import PromptRegistry
@@ -60,6 +60,7 @@ class Pipeline:
         self.log = log or (lambda m: None)
         self.prompts = PromptRegistry(settings)
         self.workdir = Path(settings.run.workdir)
+        self.offline_notes: list[str] = []                  # почему модель не подключилась — в run.json и UI
         self.llm = self._client(settings.llm, "llm")
         self.vlm = self._client(settings.vlm, "vlm")         # та же модель на том же vLLM, но свои параметры (t=0)
         self.render_backend = office.backend(settings.export.pdf_backend, settings.export.soffice_bin)
@@ -67,10 +68,12 @@ class Pipeline:
     def _client(self, ep, name) -> LLMClient | None:
         c = make_client(ep, name)
         if c is not None and not c.alive():
+            why = f" ({c.last_error})" if c.last_error else ""
             if ep.fallback_to_offline:
-                self.log(f"{name}: {ep.base_url} не отвечает — работаем эвристиками (offline)")
+                self.log(f"{name}: {ep.base_url} не отвечает{why} — работаем эвристиками (offline)")
+                self.offline_notes.append(f"{name.upper()} недоступна{why}: эвристический режим")
                 return None
-            raise RuntimeError(f"{name}: {ep.base_url} недоступен")
+            raise RuntimeError(f"{name}: {ep.base_url} недоступен{why}")
         return c
 
     # ------------------------------------------------------------------ шаги
@@ -92,7 +95,7 @@ class Pipeline:
 
     # ------------------------------------------------------------------ прогон
     def run(self, template: Path, pack: ContentPack, variants: list[str] | None = None, target: int | None = None,
-            on_stage: Callable[[str, float], None] | None = None) -> RunResult:
+            on_stage: Callable[[str, float], None] | None = None, brand: BrandBook | None = None) -> RunResult:
         stage = on_stage or (lambda name, p: None)
         t0 = time.perf_counter()
         run_dir = self.workdir / "runs" / f"{time.strftime('%Y%m%d_%H%M%S')}_{template_id_of(template)}_{pack.id}"[:120]
@@ -100,6 +103,13 @@ class Pipeline:
         (run_dir / "pack.json").write_text(pack.model_dump_json(indent=2), encoding="utf-8")
         stage("parse", 0.05)
         tm = self.parse(template)
+        if brand is not None:                 # брендбук поверх шаблона: при конфликте — по config brand.priority
+            from ..brand.apply import brand_template
+            tm = brand_template(tm, brand, self.s.brand.priority, self.s.brand.replace_logo)
+            (run_dir / "brand.json").write_text(json.dumps({"brandbook": brand.model_dump(), "priority": self.s.brand.priority,
+                                                            "applied": tm.design.brand.model_dump()},
+                                                           ensure_ascii=False, indent=2), encoding="utf-8")
+            self.log(f"brand: {'; '.join(tm.design.notes[-1:] + tm.design.brand.notes)}")
         t_parse = time.perf_counter()
         (run_dir / "template.json").write_text(json.dumps({"file": str(template), "template_id": tm.design.template_id},
                                                           ensure_ascii=False), encoding="utf-8")
@@ -122,6 +132,7 @@ class Pipeline:
         res.llm_stats = {n: dict(c.stats) for n, c in (("llm", self.llm), ("vlm", self.vlm)) if c is not None}
         if res.timings["total"] > self.s.run.max_generation_seconds:
             res.notes.append(f"Превышен бюджет {self.s.run.max_generation_seconds} с: {res.timings['total']:.0f} с")
+        res.notes += self.offline_notes
         if self.render_backend == "none":
             res.notes.append("LibreOffice не найден: PDF, PNG и VLM-аудит пропущены (установите soffice)")
         (run_dir / "run.json").write_text(json.dumps({
@@ -140,6 +151,7 @@ class Pipeline:
         images = ImageProvider(pack, self.s.text_to_image, self.workdir / "cache" / "images", tm.design, self.llm,
                                self.prompts, self.s.run.seed, self.log)
         plan = compose_variant(ov, tm, pack, v, self.s, self.llm, self.prompts, images, self.log)
+        (vdir / "outline.json").write_text(ov.model_dump_json(indent=2), encoding="utf-8")   # + выбранные выводы
         t_compose = time.perf_counter()
         report, files, pngs = self._build_and_audit(plan, tm, pack, vdir, auto_fix=True)
         vr = VariantResult(variant=v, label=VARIANTS[v].label, plan=plan, audit=report, files=files, pngs=pngs)
@@ -195,10 +207,20 @@ class Pipeline:
         (vdir / "audit.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
         return report, files, [str(p) for p in pngs]
 
-    # ------------------------------------------------------------------ исправления из UI
-    def fix(self, run_dir: Path, variant: str, selected: list[str]) -> VariantResult:
+    def _run_template(self, run_dir: Path) -> TemplateModel:
+        """Шаблон прогона для пересборки — с тем же брендбуком, что при генерации (иначе бренд слетает)."""
         meta = json.loads((run_dir / "template.json").read_text(encoding="utf-8"))
         tm = self.parse(Path(meta["file"]))
+        if (run_dir / "brand.json").exists():
+            from ..brand.apply import brand_template
+            b = json.loads((run_dir / "brand.json").read_text(encoding="utf-8"))
+            tm = brand_template(tm, BrandBook.model_validate(b["brandbook"]), b.get("priority", self.s.brand.priority),
+                                self.s.brand.replace_logo)
+        return tm
+
+    # ------------------------------------------------------------------ исправления из UI
+    def fix(self, run_dir: Path, variant: str, selected: list[str]) -> VariantResult:
+        tm = self._run_template(run_dir)
         pack = ContentPack.model_validate_json((run_dir / "pack.json").read_text(encoding="utf-8"))
         vdir = run_dir / variant
         plan = DeckPlan.model_validate_json((vdir / "plan.json").read_text(encoding="utf-8"))
@@ -208,4 +230,32 @@ class Pipeline:
         report, files, pngs = self._build_and_audit(plan, tm, pack, vdir, auto_fix=False, selected=set())
         report.fixed = done
         (vdir / "audit.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        return VariantResult(variant=variant, label=VARIANTS[variant].label, plan=plan, audit=report, files=files, pngs=pngs)
+
+    # ------------------------------------------------------------------ другой график / вывод из UI
+    def revise_viz(self, run_dir: Path, variant: str, slide: int, chart: int | None = None,
+                   title: int | None = None) -> VariantResult:
+        """Слайд данных: поставить другой из 2–3 готовых графиков и/или другой вывод в заголовок, пересобрать файл."""
+        from ..composing.composer import revise_data_slide
+        tm = self._run_template(run_dir)
+        pack = ContentPack.model_validate_json((run_dir / "pack.json").read_text(encoding="utf-8"))
+        vdir = run_dir / variant
+        plan = DeckPlan.model_validate_json((vdir / "plan.json").read_text(encoding="utf-8"))
+        ov = Outline.model_validate_json((vdir / "outline.json").read_text(encoding="utf-8"))
+        ps = plan.slides[slide]
+        if ps.outline_index is None or ps.outline_index >= len(ov.slides) or ov.slides[ps.outline_index].viz is None:
+            raise ValueError("на этом слайде нет графика по данным")
+        o = ov.slides[ps.outline_index]
+        v = o.viz
+        if chart is not None and 0 <= chart < len(v.alternatives):
+            alt = v.alternatives[chart]
+            v.chosen, v.prepared, v.table_view = chart, alt.prepared, alt.table_view
+            v.kind = "table" if alt.table_view is not None else "chart"
+            v.chart_type = alt.prepared.chart_type if alt.prepared is not None else None
+        if title is not None and 0 <= title < len(v.titles):
+            v.title_choice, v.title_fixed = title, True
+            o.title = v.titles[title]
+        revise_data_slide(ps, o, tm, pack, self.s)
+        report, files, pngs = self._build_and_audit(plan, tm, pack, vdir, auto_fix=True)
+        (vdir / "outline.json").write_text(ov.model_dump_json(indent=2), encoding="utf-8")
         return VariantResult(variant=variant, label=VARIANTS[variant].label, plan=plan, audit=report, files=files, pngs=pngs)

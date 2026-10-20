@@ -135,7 +135,23 @@ def write_slide(o: OutlineSlide, t: TemplateSlide, keep_items: int, pack: Conten
     out = clean(raw, sp, pack, o)
     if proof and mode == "llm":
         out = proofread(o, out, sp, pack, llm, prompts)
-    return out, mode
+    return _drop_filenames(out), mode
+
+
+# имя файла данных («Support_tickets.csv») — служебное: на слайде ему место только в строке «Источник: …»
+_FILENAME = re.compile(r"[\w\-.]+\.(?:csv|tsv|xlsx?|json|txt|md|docx?|pdf|pptx)\b", re.IGNORECASE)
+
+
+def _drop_filenames(texts: dict[str, list[str]]) -> dict[str, list[str]]:
+    out = {}
+    for sid, vals in texts.items():
+        clean_vals = []
+        for v in vals:
+            if v and _FILENAME.search(v) and not re.search(r"\w{3,}", _FILENAME.sub("", v)):
+                v = ""                                   # весь текст — имя файла: слот пустой, фигура уйдёт
+            clean_vals.append(v)
+        out[sid] = clean_vals if any(x.strip() for x in clean_vals) else []
+    return out
 
 
 def proofread(o: OutlineSlide, texts: dict[str, list[str]], sp: list[SlotSpec], pack: ContentPack,
@@ -291,39 +307,131 @@ def offline_texts(o: OutlineSlide, sp: list[SlotSpec], pack: ContentPack) -> dic
     points = o.points or ([o.message] if o.message else [])
     out: dict[str, list[str]] = {}
     loose = iter(ofacts or [f for f in pack.facts if numbers_in(f.text)])   # цифры вне карточек — по порядку
+    free = _free_texts(o, sp, points)
+    heads = {s.item: _cut(_card_heading(points[s.item]), s.chars) for s in sp       # заголовки карточек без цифры
+             if s.slot.role == SlotRole.heading and s.item is not None and s.item < len(points)
+             and not (s.item < len(ofacts))}
+    whole = o.viz is not None and o.viz.kind != "cards"   # слайд с графиком: тезис целиком или никак
+
+    def cut(text: str, limit: int) -> str:
+        return (text if len(text) <= limit * 1.3 else "") if whole else _cut(text, limit)
+
     for s in sp:
         r, i = s.slot.role, s.item
         pt = points[i] if i is not None and i < len(points) else (points[0] if points and i is None else "")
         fact = ofacts[i] if i is not None and i < len(ofacts) else None
         if i is None and (r == SlotRole.number or (s.slot.parts and any(p.role == SlotRole.number for p in s.slot.parts))):
             fact = next(loose, None)
-        if s.slot.parts and len(s.slot.parts) > 1:
+        if s.slot.parts and len(s.slot.parts) > 1 and i is None and s.slot.shape_id in free:
+            # большой блок «заголовок + текст» вне карточек: первый пункт — заголовок, остальные — абзацы текста
+            head, *rest = free[s.slot.shape_id]
+            out[s.slot.shape_id] = [_cut(head if p.role == SlotRole.heading else "\n".join(rest) if rest else "",
+                                         p.max_chars) for p in s.slot.parts]
+        elif s.slot.parts and len(s.slot.parts) > 1:
             num = _fact_number(fact) if fact else ""
             parts = []
             for p in s.slot.parts:
-                parts.append(num if p.role == SlotRole.number else _cut(_heading(pt) if p.role == SlotRole.heading else (fact.text if fact else pt), p.max_chars))
+                parts.append(num if p.role == SlotRole.number else _cut(_card_heading(pt) if p.role == SlotRole.heading
+                                                                        else (_label(fact) if fact else pt), p.max_chars))
             out[s.slot.shape_id] = parts
         elif r == SlotRole.title:
             out[s.slot.shape_id] = [_cut(o.title, s.chars)]
+        elif r == SlotRole.subtitle and i is None:
+            out[s.slot.shape_id] = [cut(free.get(s.slot.shape_id, ""), s.chars)]
         elif r == SlotRole.subtitle:
-            out[s.slot.shape_id] = [_cut(o.message or (points[0] if points else ""), s.chars)]
+            out[s.slot.shape_id] = [_cut(pt, s.chars)]
         elif r == SlotRole.heading:
-            out[s.slot.shape_id] = [_cut(_heading(pt), s.chars)]
+            # у карточки с цифрой заголовок — сама цифра («68%», «40 с»), подпись под ней объясняет её
+            out[s.slot.shape_id] = [_fact_number(fact) if fact and i is not None else heads.get(i) or _cut(_card_heading(pt), s.chars)]
         elif r == SlotRole.number:
             out[s.slot.shape_id] = [_fact_number(fact) if fact else ""]
         elif r == SlotRole.bullets:
-            items = points if i is None else [pt]
-            out[s.slot.shape_id] = [_cut(p, max(20, s.chars // max(1, s.n_bullets))) for p in items[: max(1, s.n_bullets)]]
+            items = [p for p in points if p not in free.values()] if i is None else [pt]   # что уже в подписи — не повторяем
+            lim = max(20, s.chars // max(1, s.n_bullets))
+            got = [cut(p, lim) for p in items[: max(1, s.n_bullets)]]
+            out[s.slot.shape_id] = [x for x in got if x] or ([""] if whole else got)
         elif r in (SlotRole.body, SlotRole.caption):
-            src = pt if i is not None else (o.message or " ".join(points))
+            src = pt if i is not None else free.get(s.slot.shape_id, "")
+            h = heads.get(i) if i is not None else None
+            if h and pt.startswith(h) and len(pt) > len(h) + 3:
+                src = pt[len(h):].strip(" ,:;—–-")          # «Предлагать» / «ассистента текущим клиентам» — без повтора
             if fact and i is not None:
-                src = fact.text
-            out[s.slot.shape_id] = [_cut(src, s.chars)]
+                src = _label(fact) if _shows_number(sp, i) else fact.text
+            out[s.slot.shape_id] = [cut(src, s.chars)]
         elif r == SlotRole.label:
             out[s.slot.shape_id] = [f"Этап {i + 1}" if i is not None and o.kind.value == "process" else ""]
         else:
             out[s.slot.shape_id] = [""]
     return out
+
+
+def _free_texts(o: OutlineSlide, sp: list[SlotSpec], points: list[str]) -> dict[str, str]:
+    """Слоты вне карточек (подзаголовок, подпись, текст без номера элемента): каждому — свой текст, по одному разу.
+    Раньше все такие слоты получали одну и ту же мысль слайда, обрезанную под разную длину («Мы запускаем»,
+    «Мы запускаем AI-ассистента»…), и слайд повторял сам себя. Крупные слоты получают текст первыми; мысль слайда
+    идёт, только если добавляет к заголовку больше пары слов; то, что не досталось никому, остаётся пустым."""
+    in_items = {s.item for s in sp if s.item is not None}
+    cands, seen = [], set()
+    title_words = len(o.title.split())
+    if o.message and len(o.message.split()) >= title_words + 3:
+        cands.append(o.message)
+    cands += [p for k, p in enumerate(points) if k not in in_items]
+    uniq = []
+    for c in cands:
+        key = c.strip().lower()
+        if key and key not in seen and key != o.title.strip().lower():
+            seen.add(key)
+            uniq.append(c)
+    def composite(s) -> bool:
+        return bool(s.slot.parts) and len(s.slot.parts) > 1 and {p.role for p in s.slot.parts} <= {SlotRole.heading,
+                                                                                                 SlotRole.body}
+    slots = sorted((s for s in sp if s.item is None and (composite(s) or not s.slot.parts or len(s.slot.parts) < 2)
+                    and s.slot.role in (SlotRole.subtitle, SlotRole.body, SlotRole.caption)), key=lambda s: -s.chars)
+    out: dict = {}
+    for s in slots:
+        if not uniq:
+            break
+        if composite(s):                         # «заголовок + текст» забирает все оставшиеся пункты
+            out[s.slot.shape_id], uniq = uniq, []
+        else:
+            out[s.slot.shape_id] = uniq.pop(0)
+    return out
+
+
+_PRONOUN = {"мы", "я", "вы", "он", "она", "оно", "они", "это", "наш", "наша", "наше", "наши", "ваш", "ваша", "ваши"}
+
+
+def _card_heading(text: str) -> str:
+    """Заголовок карточки: цифра с единицей, если она есть в пункте («4 месяца»), иначе первые слова без
+    местоимения в начале («Мы запускаем ассистента» -> «Запускаем ассистента»)."""
+    m = re.search(_NUM_UNIT, text or "")
+    if m and m.group(2):
+        return m.group(0).strip()
+    words = (text or "").split()
+    while len(words) > 2 and words[0].lower().strip(",.:") in _PRONOUN:
+        words = words[1:]
+    t = " ".join(words)
+    return _heading(t[:1].upper() + t[1:])
+
+
+def _shows_number(sp: list, item: int) -> bool:
+    return any(x.item == item and (x.slot.role in (SlotRole.number, SlotRole.heading)
+                                   or any(p.role == SlotRole.number for p in x.slot.parts)) for x in sp)
+
+
+def _label(fact) -> str:
+    """Подпись к цифре факта: текст факта без самой цифры, чтобы в узкую подпись влез смысл, а не повтор
+    («Время подготовки черновика письма сократилось с 12 до 4 минут» -> «Время подготовки черновика письма сократилось»)."""
+    text = re.sub(r"\bс\s+\d[\d.,]*\s+до\s+", "", fact.text)
+    want = numbers_in(str(fact.value)) if fact.value not in (None, "") else []
+    for m in re.finditer(r"(?:\b(?:за|на|до|от|около|почти|более|менее|в среднем)\s+)?" + _NUM_UNIT, text):
+        if m.group(1) and (not want or numbers_in(m.group(1)) == want[:1]):
+            text = text[:m.start()] + " " + text[m.end():]
+            break
+    from .fitter import clean_tail
+    text = re.sub(r"\s[—–]\s+(?=(?:на|в|за|к|по|у|с|до)\s)", " ", text)       # «экономия — на сотрудника»
+    text = clean_tail(re.sub(r"\s+", " ", re.sub(r"\bв среднем\b", "", text)).strip(" ,;:—–-"))
+    return sanitize(text[:1].upper() + text[1:]) if text else fact.text
 
 
 def _heading(text: str) -> str:
@@ -343,7 +451,9 @@ def _heading(text: str) -> str:
 
 _UNIT_WORD = {"часа": "ч", "часов": "ч", "час": "ч", "минут": "мин", "минуты": "мин", "минута": "мин",
               "секунд": "с", "секунды": "с", "процентов": "%", "процента": "%", "процент": "%"}
-_NUM_UNIT = r"(\d+(?:[.,]\d+)?)\s*(%|ч\b|час\w*|мин\w*|сек\w*|млн|млрд|тыс\.?|₽|раз\w*)?"
+_NUM_UNIT = (r"(\d+(?:[.,]\d+)?)\s*(%|ч\b|час\w*|мин\w*|сек\w*|млн|млрд|тыс\.?|₽|раз\w*"
+             r"|мес\w*|дн(?:я|ей|и)\b|недел\w*|лет\b|год(?:а|ов)?\b"
+             r"|компани\w*|клиент\w*|сотрудник\w*|пользовател\w*|человек\b|чел\.)?")
 
 
 def _fact_number(fact) -> str:
@@ -373,10 +483,38 @@ def _fact_number(fact) -> str:
 
 def _cut(text: str, limit: int) -> str:
     from .fitter import truncate_words
-    return truncate_words(re.sub(r"\s+", " ", text or "").strip(), max(4, limit))
+    full = re.sub(r"\s+", " ", text or "").strip()
+    out = truncate_words(full, max(4, limit))
+    if len(full.split()) >= 5 and len(out.split()) == 1 and not re.search(r"\d", out):    # заголовки (≤ 4 слов) — можно
+        return ""                               # «Крупнейшая» от целой фразы — обрывок хуже пустого слота
+    return out
 
 
 # ----------------------------------------------------------------------------- сокращение
+
+# окончания прилагательных/причастий: «партнёрской», «новую», «ключевых»
+_ADJ_END = re.compile(r"[а-яё]{3,}(?:[ыиоа]й|[ая]я|[оеё]е|[ыи]е|[ыи]х|[ую]ю|ого|его|ому|ему|[ыи]ми|[ыи]м)$")
+_WORD_EDGE = ",;:—–-«»\"()!?."
+
+
+def no_dangling(short: str, full: str) -> str:
+    """Сокращение модели оборвало фразу на прилагательном: «…на партнёрскую сеть» → «…партнёрской».
+    Признак обрыва — в исходной фразе это прилагательное (та же основа) стояло перед словом, которого в
+    сокращении нет. Такое прилагательное убираем: «Утвердите бюджет» лучше, чем «Утвердите бюджет партнёрской»."""
+    from .fitter import clean_tail
+    words = short.split()
+    src = [w.strip(_WORD_EDGE).lower() for w in full.split()]
+    while len(words) > 1:
+        last = words[-1].strip(_WORD_EDGE).lower()
+        if not _ADJ_END.fullmatch(last):
+            break
+        have = {w.strip(_WORD_EDGE).lower() for w in words}
+        stem = last[:-2]
+        if not any(w.startswith(stem) and _ADJ_END.fullmatch(w) and src[i + 1] not in have
+                   for i, w in enumerate(src[:-1])):
+            break
+        words.pop()
+    return clean_tail(" ".join(words)) if len(words) < len(short.split()) else short
 
 def shorten(o: OutlineSlide, items: list[tuple[str, str, int]], llm: LLMClient | None,
             prompts: PromptRegistry | None) -> dict[str, str]:
@@ -390,7 +528,7 @@ def shorten(o: OutlineSlide, items: list[tuple[str, str, int]], llm: LLMClient |
             prompt = prompts.render("shorten", title=o.title,
                                     items=[{"key": k, "limit": lim, "length": len(text), "text": text} for k, _, text, lim in keys])
             ans = llm.complete_json([ChatMessage("user", prompt)], schema, max_tokens=800, temperature=0.2)
-            return {sid: sanitize(str(getattr(ans, k)).strip()) for k, sid, _, _ in keys}
+            return {sid: sanitize(no_dangling(str(getattr(ans, k)).strip(), text)) for k, sid, text, _ in keys}
         except LLMError:
             pass
     return {sid: sanitize(_cut(text, lim)) for sid, text, lim in items}

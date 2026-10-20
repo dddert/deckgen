@@ -55,25 +55,43 @@ def _to_openai(m: ChatMessage) -> dict:
     return {"role": m.role, "content": [{"type": "text", "text": m.content}] + [_image_part(i) for i in m.images]}
 
 
+def headers_of(ep: ModelEndpoint) -> dict[str, str]:
+    """Доп. заголовки запроса: пустые значения (переменная окружения не задана) не отправляются."""
+    return {str(k): str(v).strip() for k, v in (ep.extra_headers or {}).items() if v is not None and str(v).strip()}
+
+
 class LLMClient:
     def __init__(self, ep: ModelEndpoint, name: str = "llm"):
         from openai import OpenAI
         self.ep, self.name = ep, name
-        self.client = OpenAI(base_url=ep.base_url, api_key=ep.api_key or "none", timeout=ep.timeout_seconds, max_retries=1)
+        self.client = OpenAI(base_url=ep.base_url, api_key=ep.api_key or "none", timeout=ep.timeout_seconds, max_retries=1,
+                             default_headers=headers_of(ep) or None)
         self._sem = threading.BoundedSemaphore(max(1, ep.max_concurrency))
         self._lock = threading.Lock()
         self._alive: bool | None = None
+        self.last_error: str | None = None
         self.stats = {"calls": 0, "errors": 0, "json_retries": 0, "prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0}
 
     # ------------------------------------------------------------------
     def alive(self) -> bool:
-        """Сервер отвечает? (кэшируется на время прогона)"""
+        """Сервер отвечает? (кэшируется на время прогона)
+
+        Не у каждого провайдера есть GET /models: 404/405 значит, что сервер доступен, — тогда работаем. 401/403 и
+        сетевые ошибки — модель недоступна, причина в last_error (без неё отказ авторизации выглядел как «не отвечает»).
+        """
         if self._alive is None:
+            from openai import APIStatusError
             try:
-                self.client.with_options(timeout=5, max_retries=0).models.list()
+                self.client.with_options(timeout=10, max_retries=0).models.list()
                 self._alive = True
-            except Exception:  # noqa: BLE001
+            except APIStatusError as e:
+                self._alive = e.status_code in (404, 405)
+                if not self._alive:
+                    hint = " (проверьте api_key и Project-ID)" if e.status_code in (401, 403) else ""
+                    self.last_error = f"HTTP {e.status_code}{hint}: {str(e.message)[:200]}"
+            except Exception as e:  # noqa: BLE001
                 self._alive = False
+                self.last_error = f"{type(e).__name__}: {str(e)[:200]}"
         return self._alive
 
     def complete(self, messages: list[ChatMessage], **kw: Any) -> str:
@@ -102,10 +120,18 @@ class LLMClient:
         return resp.choices[0].message.content or ""
 
     def complete_json(self, messages: list[ChatMessage], schema: type[T], **kw: Any) -> T:
+        js = schema.model_json_schema()
+        if self.ep.strict_schema:
+            js = _strict(js)
         if self.ep.structured_output:
-            kw["response_format"] = {"type": "json_schema",
-                                     "json_schema": {"name": schema.__name__, "schema": schema.model_json_schema()}}
+            kw["response_format"] = {"type": "json_schema", "json_schema": {"name": schema.__name__, "schema": js}}
         msgs, last = list(messages), None
+        if self.ep.schema_in_prompt:             # не все провайдеры соблюдают response_format (Inference API — нет)
+            hint = ("\n\nОтвет — один JSON-объект строго по этой JSON-схеме: те же ключи, без пояснений и без ```.\n"
+                    + json.dumps(js, ensure_ascii=False, separators=(",", ":")))
+            k = max(i for i, m in enumerate(msgs) if m.role == "user") if any(m.role == "user" for m in msgs) else -1
+            if k >= 0:
+                msgs[k] = ChatMessage(msgs[k].role, msgs[k].content + hint, msgs[k].images)
         for _ in range(max(1, self.ep.json_retries + 1)):
             text = self.complete(msgs, **dict(kw))
             try:
@@ -117,6 +143,20 @@ class LLMClient:
                 msgs = msgs + [ChatMessage("assistant", text[:4000]),
                                ChatMessage("user", f"Ответ не прошёл проверку схемы: {str(e)[:600]}. Верни только исправленный JSON.")]
         raise LLMError(f"{self.name}: невалидный JSON после повторов: {last}")
+
+
+def _strict(node: Any) -> Any:
+    """Схема в строгом стиле OpenAI (его требует Yandex AI Studio): у каждого объекта все поля в required и
+    additionalProperties: false. Модель присылает и поля со значением по умолчанию — pydantic их принимает как есть."""
+    if isinstance(node, list):
+        return [_strict(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _strict(v) for k, v in node.items()}
+    if isinstance(out.get("properties"), dict):
+        out["required"] = list(out["properties"])
+        out["additionalProperties"] = False
+    return out
 
 
 def _strip(text: str) -> str:

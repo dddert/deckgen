@@ -1,0 +1,56 @@
+{
+  "global": {
+    "violet": {
+      "500": {
+        "value": "#5B3DF5",
+        "type": "color"
+      }
+    },
+    "orange": {
+      "500": {
+        "value": "#FF7A1A",
+        "type": "color"
+      }
+    },
+    "green": {
+      "500": {
+        "value": "#13B57D",
+        "type": "color"
+      }
+    },
+    "fontFamilies": {
+      "heading": {
+        "value": "Golos Text",
+        "type": "fontFamilies"
+      },
+      "body": {
+        "value": "Golos Text",
+        "type": "fontFamilies"
+      }
+    }
+  },
+  "semantic": {
+    "primary": {
+      "value": "#5B3DF5",
+      "type": "color"
+    },
+    "accent": {
+      "value": "#FF7A1A",
+      "type": "color"
+    },
+    "text": {
+      "value": "#1E1B2E",
+      "type": "color"
+    },
+    "typography": {
+      "h1": {
+        "value": {
+          "fontFamily": "Golos Text",
+          "fontWeight": "700",
+          "fontSize": "40"
+        },
+        "type": "typography"
+      }
+    }
+  }
+}

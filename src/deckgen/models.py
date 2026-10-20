@@ -89,6 +89,55 @@ class TypeRole(BaseModel):
     usage: int = 0
 
 
+class BrandColor(BaseModel):
+    hex: str                       # 'RRGGBB'
+    role: ColorRole
+    name: str = ""
+
+
+class BrandLogo(BaseModel):
+    path: str
+    variant: Literal["light", "dark", "any"] = "any"   # light — светлый знак для тёмного фона, dark — для светлого
+
+
+class BrandBook(BaseModel):
+    """Дизайн-система бренда из токенов JSON, PDF-гайдлайна, папки с логотипами и примерами слайдов."""
+    name: str = "brand"
+    colors: list[BrandColor] = []
+    heading_font: str | None = None
+    body_font: str | None = None
+    spacing: dict[str, float] = {}             # отступы/сетка из токенов (px) — для отчёта и полей
+    logos: list[BrandLogo] = []
+    rules: list[str] = []                      # правила использования фирменных элементов (из гайдлайна)
+    sources: list[str] = []                    # откуда что взято
+    notes: list[str] = []
+
+    def color(self, role: ColorRole) -> str | None:
+        return next((c.hex for c in self.colors if c.role == role), None)
+
+
+class BrandApplied(BaseModel):
+    """Что из брендбука применено к шаблону: карта цветов и шрифтов для готового файла, логотипы."""
+    name: str
+    applied: bool = True                       # False — приоритет у шаблона: брендбук только учтён в отчёте
+    color_map: dict[str, str] = {}             # цвет шаблона -> цвет бренда
+    font_map: dict[str, str] = {}              # гарнитура шаблона -> гарнитура бренда
+    heading_font: str | None = None
+    body_font: str | None = None
+    logo_light: str | None = None
+    logo_dark: str | None = None
+    logo_parts: list[str] = []                 # картинки логотипа шаблона (ppt/media/...) — заменить на логотип бренда
+    # тёмная тема бренда (тёмный фон + светлый текст) на светлом шаблоне: светлые фоны и подложки -> фон/поверхность
+    # бренда, тёмный текст -> текст бренда. Пусто — бренд светлый, фоны шаблона не трогаем
+    dark_bg: str | None = None
+    dark_surface: str | None = None            # карточки и плашки: чуть светлее фона, чтобы не слиться с ним
+    dark_text: str | None = None
+    dark_slide_bgs: list[str] = []             # светлые фоны слайдов шаблона (-> dark_bg); прочие светлые заливки -> surface
+    logo_swap: dict[str, str] = {}             # тёмная часть логотипа шаблона -> её светлый вариант из шаблона (файл)
+    rules: list[str] = []
+    notes: list[str] = []
+
+
 class DesignSystem(BaseModel):
     template_id: str
     source_file: str
@@ -105,6 +154,7 @@ class DesignSystem(BaseModel):
     embedded_fonts: list[str] = []
     font_files: dict[str, str] = {}  # гарнитура -> путь к TTF для точного измерения текста
     notes: list[str] = []
+    brand: BrandApplied | None = None  # брендбук поверх шаблона (второй этап)
 
     def role(self, name: str) -> TypeRole | None:
         return next((r for r in self.type_scale if r.name == name), None)
@@ -278,12 +328,61 @@ class Fact(BaseModel):
     source: str | None = None
 
 
+class ColumnProfile(BaseModel):
+    """Что лежит в колонке — по значениям, а не по формату файла."""
+    name: str
+    kind: Literal["number", "date", "category", "text", "id", "empty"]
+    unit: str | None = None            # «%», «млн ₽», «ч» — из заголовка или из значений
+    missing: int = 0
+    missing_share: float = 0.0
+    unique: int = 0
+    # число
+    min: float | None = None
+    max: float | None = None
+    mean: float | None = None
+    median: float | None = None
+    std: float | None = None
+    total: float | None = None
+    outliers: int = 0                  # за усами Тьюки (1,5 IQR)
+    outliers_extreme: int = 0          # за 3 IQR
+    skew: float | None = None
+    integer: bool = False
+    # дата / период
+    granularity: Literal["day", "month", "quarter", "year"] | None = None
+    start: str | None = None
+    end: str | None = None
+    # категория
+    top: list[tuple[str, int]] = []
+
+
+class TableProfile(BaseModel):
+    """Профиль таблицы для выбора аналитической задачи и графика (второй этап: интерпретация данных)."""
+    rows: int
+    cols: int
+    columns: list[ColumnProfile]
+    time_axis: str | None = None       # колонка-время (даты/периоды по строкам)
+    time_granularity: str | None = None
+    time_sorted: bool = False
+    periods_in_header: list[str] = []  # «широкая» таблица: периоды (Q1…Q4, месяцы, годы) — это заголовки колонок
+    dimensions: list[str] = []         # категории и время
+    measures: list[str] = []           # числовые показатели (без id)
+    ids: list[str] = []
+    hierarchy: list[tuple[str, str]] = []   # (родитель, потомок): каждое значение потомка — ровно в одном родителе
+    shares: list[str] = []             # показатели-доли: сумма ≈ 100% или 1
+    missing_share: float = 0.0
+    size: Literal["tiny", "small", "medium", "large", "reference"] = "small"
+    typable: bool = True               # False — нет ни одного показателя и ни одной категории: график не построить
+    notes: list[str] = []              # наблюдения человеческим языком — для заметок спикера и объяснения выбора
+
+
 class DataTable(BaseModel):
     id: str
     title: str
     columns: list[str]
     rows: list[list[str | float | None]]
     source: str | None = None
+    unit: str | None = None            # единица для всей таблицы («Расходы по кварталам, млн ₽:» над таблицей в тексте)
+    profile: TableProfile | None = None
 
 
 class Asset(BaseModel):
@@ -307,18 +406,56 @@ class ContentPack(BaseModel):
     tables: list[DataTable] = []
     assets: list[Asset] = []
     source_text: str = ""          # всё, что прислал пользователь: основа для сверки цифр
+    data_notes: list[str] = []     # что загрузчик сделал с файлами данных («лист «Методика» — текст, не таблица»)
 
 
 # ---------------------------------------------------------------------------
 # Каркас колоды (planning/skeleton.py)
 # ---------------------------------------------------------------------------
 
+ChartType = Literal["column", "bar", "line", "area", "pie", "doughnut", "column_stacked", "bar_stacked", "histogram",
+                    "scatter"]
+
+
+class VizOption(BaseModel):
+    """Один вариант визуализации из рейтинга: тип, балл и почему (по свойствам данных)."""
+    chart: str                     # тип графика или "table" / "kpi"
+    score: float
+    reasons: list[str] = []
+
+
+class VizAlt(BaseModel):
+    """Готовый вариант визуализации датасета: данные уже подготовлены, остаётся стиль шаблона.
+    Пользователь переключает варианты в UI — слайд пересобирается без нового анализа."""
+    chart: str                     # тип из рейтинга: line / bar / table / table_full / kpi …
+    label: str = ""                # «Линейный график»
+    score: float = 0.0
+    reasons: list[str] = []
+    prepared: "ChartSpec | None" = None
+    table_view: "TableSpec | None" = None
+
+
 class VizSpec(BaseModel):
-    kind: Literal["chart", "table"] = "chart"
+    kind: Literal["chart", "table", "cards"] = "chart"   # cards — карточки ключевых показателей (слайд-цифры)
     data_ref: str
-    chart_type: Literal["column", "bar", "line", "area", "pie", "doughnut"] | None = None
+    chart_type: ChartType | None = None
     series: list[str] = []         # какие колонки показать (пусто — все подходящие)
     caption: str | None = None
+    # аналитический слой (второй этап): задача, рейтинг вариантов и готовые данные графика
+    task: str | None = None        # trend / comparison / composition / distribution / relationship / reference / kpi
+    task_reasons: list[str] = []
+    goal: str | None = None        # фраза пользователя, к которой относится датасет («Покажите рост…»)
+    options: list[VizOption] = []
+    prepared: "ChartSpec | None" = None
+    table_view: "TableSpec | None" = None
+    source: str | None = None      # «Источник: support_tickets.csv»
+    alternatives: list[VizAlt] = []  # 2–3 готовых графика по рейтингу (первый — выбранный по умолчанию)
+    titles: list[str] = []         # 2–3 вывода-заголовка, посчитанных по данным (первый — по умолчанию)
+    chosen: int = 0                # какой вариант графика стоит на слайде
+    title_choice: int = 0          # какой вывод стоит в заголовке
+    title_fixed: bool = False      # вывод выбрал пользователь — не подменять более коротким при нехватке места
+    insights_source: str = "heuristic"   # heuristic | llm — кто сформулировал выводы и тезисы
+    cards: list[list[str]] = []    # карточки ключевых показателей: [цифра с единицей, подпись]
 
 
 class OutlineSlide(BaseModel):
@@ -369,9 +506,10 @@ class ChartSeries(BaseModel):
 
 
 class ChartSpec(BaseModel):
-    chart_type: Literal["column", "bar", "line", "area", "pie", "doughnut"]
+    chart_type: ChartType
     categories: list[str]
     series: list[ChartSeries]
+    x_values: list[float] = []       # scatter: x каждой точки (y — в series[0].values)
     x_title: str | None = None
     y_title: str | None = None
     legend: bool = True
@@ -386,7 +524,7 @@ class TableSpec(BaseModel):
 
 
 class VisualFill(BaseModel):
-    kind: Literal["chart", "table"]
+    kind: Literal["chart", "table", "cards"]
     box: Box
     remove_ids: list[str] = []
     table_shape_id: str | None = None   # заполнить нативную таблицу образца
@@ -398,6 +536,16 @@ class VisualFill(BaseModel):
     text_color: str | None = None      # под тёмный/светлый фон слайда
     grid_color: str | None = None
     header_fill: str | None = None
+    source_note: str | None = None     # строка «Источник: …» под графиком
+    insights: list[str] = []           # тезисы-выводы, не поместившиеся в слоты образца, — панель рядом с графиком
+    insights_box: Box | None = None
+    insights_accent: str | None = None  # цвет маркера тезиса (акцент шаблона, читаемый на фоне)
+    insights_size: float | None = None
+    note_size: float | None = None     # кегль подписи «Источник: …» из шкалы шаблона
+    cards: list[list[str]] = []        # [цифра, подпись] — своя сетка карточек ключевых показателей
+    card_fill: str | None = None       # подложка карточки: цвет текста, разбавленный фоном слайда
+    card_value_size: float | None = None
+    card_label_size: float | None = None
 
 
 class StyleOp(BaseModel):
@@ -480,3 +628,7 @@ class AuditReport(BaseModel):
 
     def count(self, severity: Severity | None = None) -> int:
         return sum(1 for f in self.findings if severity is None or f.severity == severity)
+
+
+VizAlt.model_rebuild()
+VizSpec.model_rebuild()

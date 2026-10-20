@@ -29,7 +29,12 @@ UPLOADS = WORK / "uploads"
 RUNS = WORK / "runs"
 TEMPLATES = Path(settings.run.templates_dir)
 EXAMPLES = Path("data/content_packs")
-_ALLOWED = {".csv", ".xlsx", ".xlsm", ".md", ".txt", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+_ALLOWED = {".csv", ".tsv", ".xlsx", ".xlsm", ".xls", ".json", ".md", ".txt", ".docx", ".pdf", ".png", ".jpg", ".jpeg",
+            ".webp"}
+BRANDS = WORK / "brands"
+BRAND_EXAMPLES = Path("data/brandbooks")
+_BRAND_FILES = {".json", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".pptx", ".svg"}
+_IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 
 
 def _pipeline(job=None):
@@ -151,11 +156,83 @@ def examples():
     return out
 
 
+# ---------------------------------------------------------------------------- брендбук (второй этап, п. 7)
+
+def _brand_path(bid: str) -> Path:
+    if bid.startswith("example:"):
+        return _safe(BRAND_EXAMPLES, bid.split(":", 1)[1])
+    return _safe(BRANDS, bid)
+
+
+def _brand_view(bid: str) -> dict:
+    from ..brand.load import load_brand
+    try:
+        b = load_brand(_brand_path(bid))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"id": bid, "name": b.name, "colors": [c.model_dump() for c in b.colors], "heading_font": b.heading_font,
+            "body_font": b.body_font, "spacing": b.spacing, "rules": b.rules, "sources": b.sources, "notes": b.notes,
+            "logos": [{"variant": x.variant, "name": Path(x.path).name, "url": f"api/brand-logo?bid={bid}&k={k}"}
+                      for k, x in enumerate(b.logos)]}
+
+
+@app.get("/api/brands")
+def brands():
+    """Примеры брендбуков из data/brandbooks: папки и отдельные файлы токенов/гайдлайнов."""
+    out = []
+    if BRAND_EXAMPLES.exists():
+        for p in sorted(BRAND_EXAMPLES.iterdir()):
+            kind = "папка" if p.is_dir() else {".json": "токены JSON", ".pdf": "PDF-гайдлайн"}.get(p.suffix.lower())
+            if kind:
+                out.append({"id": f"example:{p.name}", "name": p.name, "kind": kind})
+    return out
+
+
+@app.post("/api/brands")
+async def upload_brand(files: list[UploadFile] = File(...)):
+    """Файлы брендбука в любом сочетании: токены .json, гайдлайн .pdf, логотипы, примеры слайдов .pptx."""
+    blobs = []
+    for f in files:
+        suf = Path(f.filename or "").suffix.lower()
+        if suf in _BRAND_FILES:
+            blobs.append((f.filename or "file", suf, await f.read()))
+    if not blobs:
+        raise HTTPException(400, "нужны файлы брендбука: .json, .pdf, .png/.jpg (логотипы) или .pptx")
+    bid = hashlib.md5(b"".join(b for _, _, b in blobs)).hexdigest()[:10]
+    d = BRANDS / bid
+    for name, suf, data in blobs:
+        stem = re.sub(r"[^\w\-.]+", "_", Path(name).stem)[:50]
+        if suf in _IMAGES:                     # картинки в брендбуке — логотипы
+            logo = stem if re.search(r"logo|логотип", stem, re.I) else f"logo_{stem}"
+            dst = d / "logos" / f"{logo}{suf}"
+        else:
+            dst = d / f"{stem}{suf}"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+    return _brand_view(bid)
+
+
+@app.get("/api/brands/{bid}")
+def brand(bid: str):
+    return _brand_view(bid)
+
+
+@app.get("/api/brand-logo")
+def brand_logo(bid: str, k: int):
+    from ..brand.load import load_brand
+    logos = load_brand(_brand_path(bid)).logos
+    if not 0 <= k < len(logos):
+        raise HTTPException(404, "нет такого логотипа")
+    return FileResponse(logos[k].path)
+
+
 @app.post("/api/runs")
 async def create_run(template_id: str = Form(...), text: str = Form(""), title: str = Form(""), audience: str = Form(""),
                      purpose: str = Form(""), slides: int = Form(0), variants: str = Form(""), example: str = Form(""),
+                     brand_id: str = Form(""), brand_priority: str = Form(""),
                      files: list[UploadFile] = File(default=[])):
     template = _template_path(template_id)
+    brand_dir = _brand_path(brand_id) if brand_id else None
     if not text.strip() and not example:
         raise HTTPException(400, "нужен текст или пример контент-пакета")
     staged: list[Path] = []
@@ -181,13 +258,19 @@ async def create_run(template_id: str = Form(...), text: str = Form(""), title: 
             pack = pack_from_text(text, title=title or None, purpose=purpose or None, audience=audience,
                                   target_slides=slides or None, files=staged)
         pipe = _pipeline(job)
+        book = None
+        if brand_dir is not None:
+            from ..brand.load import load_brand
+            book = load_brand(brand_dir)
+            if brand_priority in ("brand", "template"):
+                pipe.s.brand.priority = brand_priority
         stages = {"parse": "Разбор шаблона", "outline": "Каркас колоды", "variants": "Вёрстка, аудит и экспорт трёх вариантов",
                   "done": "Готово"}
 
         def on_stage(name, p):
             job.stage, job.progress = stages.get(name, name), p
             job.say(job.stage)
-        res = pipe.run(template, pack, names, slides or None, on_stage=on_stage)
+        res = pipe.run(template, pack, names, slides or None, on_stage=on_stage, brand=book)
         return {"run_id": res.run_dir.name}
 
     return {"job_id": JOBS.submit("run", work).id}
@@ -215,6 +298,10 @@ def run(run_id: str):
            "llm_stats": meta.get("llm_stats", {}), "title": outline.get("title"), "variants": {}}
     for v, info in meta["variants"].items():
         out["variants"][v] = _variant_view(d, v, info.get("label", v), info.get("timings", {}))
+    if (d / "brand.json").exists():
+        a = json.loads((d / "brand.json").read_text(encoding="utf-8"))["applied"]
+        out["brand"] = {"name": a["name"], "applied": a["applied"], "color_map": a["color_map"], "fonts": a["font_map"],
+                        "logos": len(a["logo_parts"]), "rules": a["rules"], "notes": a["notes"]}
     return out
 
 
@@ -225,10 +312,87 @@ def _variant_view(d: Path, v: str, label: str, timings: dict) -> dict:
     files = {k: f"{v}/{Path(p).name}" for k, p in (("pptx", vdir / f"deck_{v}.pptx"), ("pdf", vdir / f"deck_{v}.pdf"),
                                                     ("html", vdir / f"deck_{v}.html")) if Path(p).exists()}
     pngs = sorted((vdir / "png").glob("slide-*.png")) if (vdir / "png").exists() else []
+    osl = json.loads((vdir / "outline.json").read_text(encoding="utf-8")).get("slides", []) \
+        if (vdir / "outline.json").exists() else []
+
+    def viz(s: dict) -> dict | None:
+        k = s.get("outline_index")
+        return _viz_view(osl[k], s.get("visual")) if k is not None and k < len(osl) else None
     return {"label": label, "timings": timings, "files": files,
             "slides": [{"index": s["index"], "title": s["title"], "kind": s["kind"], "template_slide": s["template_slide"] + 1,
-                        "png": f"{v}/png/{pngs[i].name}" if i < len(pngs) else None} for i, s in enumerate(plan["slides"])],
+                        "png": f"{v}/png/{pngs[i].name}" if i < len(pngs) else None, "viz": viz(s)}
+                       for i, s in enumerate(plan["slides"])],
             "audit": audit, "llm_mode": plan.get("llm_mode")}
+
+
+def _viz_view(o: dict, visual: dict | None = None) -> dict | None:
+    """Почему у слайда такой график: задача, цель из текста, рейтинг вариантов с причинами (UI и скринкаст),
+    2–3 готовых графика с превью и 2–3 вывода — пользователь выбирает, слайд пересобирается."""
+    v = o.get("viz") or {}
+    if not v.get("options"):
+        return None
+    from ..analytics.recommend import CHART_RU, TASK_RU
+    alts = v.get("alternatives") or []
+    colors = _palette_of(visual)
+    return {"task": TASK_RU.get(v.get("task") or "", v.get("task")), "task_reasons": v.get("task_reasons", []),
+            "goal": v.get("goal"), "source": v.get("source"),
+            "options": [{"chart": CHART_RU.get(x["chart"], x["chart"]), "score": x["score"], "reasons": x["reasons"]}
+                        for x in v["options"]],
+            "alternatives": [{"chart": a["chart"], "label": a.get("label") or CHART_RU.get(a["chart"], a["chart"]),
+                              "score": a.get("score", 0), "reasons": a.get("reasons", []),
+                              "preview": _preview(a, colors)} for a in alts],
+            "titles": v.get("titles") or [o.get("title", "")], "chosen": v.get("chosen", 0),
+            "title_choice": v.get("title_choice", 0), "current_title": o.get("title", ""),
+            "insights_source": v.get("insights_source", "heuristic"), "points": o.get("points", [])}
+
+
+def _palette_of(visual: dict | None) -> list[str]:
+    """Цвета превью — из графика на слайде (палитра шаблона или бренда под фон слайда)."""
+    out: list[str] = []
+    ch = (visual or {}).get("chart") or {}
+    out += [c for c in ch.get("point_colors") or [] if c]
+    out += [s.get("color") for s in ch.get("series") or [] if s.get("color")]
+    if (visual or {}).get("header_fill"):
+        out.append(visual["header_fill"])
+    return list(dict.fromkeys(out)) or ["0077FF", "FF8A00", "00A86B", "8E44AD", "E74C3C"]
+
+
+def _preview(a: dict, colors: list[str]) -> str:
+    """SVG-превью варианта (тот же рисовальщик, что у HTML-экспорта) или HTML-таблица на 7 строк."""
+    import html as _h
+
+    from ..models import ChartSpec
+    from ..render.html import _svg
+    if a.get("prepared"):
+        ch = ChartSpec.model_validate(a["prepared"])
+        if ch.chart_type in ("pie", "doughnut"):
+            ch.point_colors = [colors[i % len(colors)] for i in range(len(ch.categories))]
+        for i, s in enumerate(ch.series):
+            s.color = colors[i % len(colors)]
+        return _svg(ch, 300, 170, "#5b6170")
+    t = a.get("table_view") or {}
+    head = "".join(f"<th>{_h.escape(str(c))}</th>" for c in t.get("columns", []))
+    rows = "".join("<tr>" + "".join(f"<td>{_h.escape(str(c))}</td>" for c in r) + "</tr>" for r in t.get("rows", [])[:7])
+    return f"<table class='pv'><tr>{head}</tr>{rows}</table>"
+
+
+class VizChoice(BaseModel):
+    chart: int | None = None
+    title: int | None = None
+
+
+@app.post("/api/runs/{run_id}/{variant}/slides/{index}/viz")
+def choose_viz(run_id: str, variant: str, index: int, req: VizChoice):
+    """Другой из 2–3 графиков и/или другой вывод на слайде данных — пересборка варианта с аудитом."""
+    d = _safe(RUNS, run_id)
+    _safe(d, variant)
+
+    def work(job):
+        job.stage = "Пересборка слайда"
+        r = _pipeline(job).revise_viz(d, variant, index, req.chart, req.title)
+        return {"slides": len(r.plan.slides), "left": len(r.audit.findings)}
+
+    return {"job_id": JOBS.submit("viz", work).id}
 
 
 class FixRequest(BaseModel):

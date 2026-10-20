@@ -1,0 +1,97 @@
+# Приложение в пространстве u-<логин> кластера КУБИТ. Подстановки (envsubst в задании deploy):
+#   ${APP} — имя приложения из портала, ${HOST} — адрес <имя>-<логин>.kubit.internal, ${IMAGE} — образ из сборки,
+#   ${LLM_BASE_URL} ${LLM_SERVED_NAME} ${VLM_BASE_URL} ${VLM_SERVED_NAME} — сервер инференса (переменные CI).
+# Ключ и Project-ID модели — в Secret app-secrets (создаёт конвейер из Masked-переменных CI).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${APP}
+  labels: {kubit.internal/project: ${KUBE_PROJECT}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}                # том ReadWriteOnce: новый под стартует после остановки старого
+  selector:
+    matchLabels: {kubit.internal/app: ${APP}}
+  template:
+    metadata:
+      labels: {kubit.internal/app: ${APP}, kubit.internal/project: ${KUBE_PROJECT}}
+    spec:
+      imagePullSecrets: [{name: app-registry}]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: app
+          image: ${IMAGE}
+          ports: [{containerPort: 8080}]
+          env:
+            - {name: LLM_PROVIDER, value: "${LLM_PROVIDER}"}
+            - {name: VLM_PROVIDER, value: "${LLM_PROVIDER}"}
+            - {name: LLM_BASE_URL, value: "${LLM_BASE_URL}"}
+            - {name: LLM_SERVED_NAME, value: "${LLM_SERVED_NAME}"}
+            - {name: VLM_BASE_URL, value: "${VLM_BASE_URL}"}
+            - {name: VLM_SERVED_NAME, value: "${VLM_SERVED_NAME}"}
+            - name: LLM_API_KEY
+              valueFrom: {secretKeyRef: {name: app-secrets, key: llm-api-key}}
+            - name: LLM_PROJECT_ID
+              valueFrom: {secretKeyRef: {name: app-secrets, key: llm-project-id}}
+            - name: VLM_API_KEY
+              valueFrom: {secretKeyRef: {name: app-secrets, key: llm-api-key}}
+            - name: VLM_PROJECT_ID
+              valueFrom: {secretKeyRef: {name: app-secrets, key: llm-project-id}}
+          readinessProbe:
+            httpGet: {path: /api/health, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /api/health, port: 8080}
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "2", memory: 4Gi}      # разбор шаблонов и LibreOffice (PDF/PNG) — до 2–3 ГБ
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}     # результаты, загрузки, кэш разбора шаблонов
+            - {name: tmp, mountPath: /tmp}       # HOME и профиль LibreOffice
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: ${APP}-data}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${APP}-data
+  labels: {kubit.internal/project: ${KUBE_PROJECT}}
+spec:
+  storageClassName: zfs-retain
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${APP}
+  labels: {kubit.internal/project: ${KUBE_PROJECT}}
+spec:
+  selector: {kubit.internal/app: ${APP}}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ${APP}
+  labels: {kubit.internal/project: ${KUBE_PROJECT}}
+spec:
+  parentRefs: [{name: main, namespace: gateway, sectionName: https}]
+  hostnames: ["${HOST}"]
+  rules:
+    - backendRefs: [{name: ${APP}, port: 80}]

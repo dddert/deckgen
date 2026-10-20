@@ -12,3 +12,10 @@ assets/fonts/*.ttf
 .env
 .DS_Store
 .ruff_cache/
+.deckgen
+# скилл pptx — лицензия Anthropic, не для публикации
+.claude/skills/pptx/
+
+# значения CI из портала КУБИТ — только в архиве для команды, не в git
+КУБИТ_переменные_CI.txt
+*.zip

@@ -8,6 +8,8 @@ agents:
     versions:
       v1: { file: skeleton/v1.md, skills: [storytelling/v1, density/v1, dataviz/v1],
             changelog: "первая версия v2: один короткий вызов на колоду, тексты пишет slide_writer параллельно" }
+      v2: { file: skeleton/v1.md, skills: [storytelling/v1, density/v1, dataviz/v2],
+            changelog: "скилл dataviz v2: пороги выбора графика (точек, категорий, долей), без смысла только в цвете" }
   slide_writer:
     description: Тексты одного слайда под слоты конкретного слайда-образца (ёмкость в знаках, роли, карточки)
     versions:
@@ -17,12 +19,16 @@ agents:
             changelog: "скилл visual_design; подсказки по слоту из карты занятости (строк помещается, рядом графика шаблона); самопроверка перед ответом" }
       v3: { file: slide_writer/v3.md, skills: [template_fit/v1, density/v1, visual_design/v1, literacy/v1],
             changelog: "скилл literacy: орфография, пунктуация, цифры ровно как в фактах, нумерация по порядку; самопроверка корректора" }
+      v4: { file: slide_writer/v3.md, skills: [template_fit/v1, density/v1, visual_design/v1, literacy/v1, typography/v1],
+            changelog: "скилл typography: роли текста различимы по длине, строка 45–75 знаков, без висячих слов и предлогов" }
   shorten:
     description: Сократить тексты, которые не влезли в рамку после подбора кегля
     versions:
       v1: { file: shorten/v1.md, skills: [template_fit/v1], changelog: "первая версия" }
       v2: { file: shorten/v2.md, skills: [template_fit/v1, literacy/v1],
             changelog: "сокращать перефразированием, без обрыва на предлоге/скобке; скилл literacy" }
+      v3: { file: shorten/v2.md, skills: [template_fit/v1, literacy/v1, typography/v1],
+            changelog: "скилл typography: сокращённый текст без висячего слова в последней строке" }
   rewrite:
     description: Переписать слайд по замечанию аудита, выбранному пользователем
     versions:
@@ -33,6 +39,11 @@ agents:
     description: Корректура текстов слайда — только орфография и пунктуация; правка принимается, если цифры не изменились
     versions:
       v1: { file: proofread/v1.md, skills: [literacy/v1], changelog: "первая версия" }
+  insights:
+    description: Датасет -> 3 вывода-заголовка с разных углов и 3–4 тезиса; цифры только из посчитанных наблюдений
+    versions:
+      v1: { file: insights/v1.md, skills: [storytelling/v1, dataviz/v2, literacy/v1],
+            changelog: "первая версия: варианты выводов на выбор пользователю, каждая цифра сверяется с расчётом" }
   slide_classifier:
     description: VLM — тип слайда-образца по картинке и эвристическому разбору
     versions:
@@ -60,8 +71,8 @@ skills:
     versions: { v1: { file: density/v1.md } }
   dataviz:
     description: Выбор способа визуализации данных и правила подписи графиков
-    source: "адаптировано по идеям Akxan/ppt-agent-skill (MIT), правила ТЗ"
-    versions: { v1: { file: dataviz/v1.md } }
+    source: "адаптировано по идеям Akxan/ppt-agent-skill (MIT), правила ТЗ; v2 — база графиков nextlevelbuilder/ui-ux-pro-max-skill (MIT)"
+    versions: { v1: { file: dataviz/v1.md }, v2: { file: dataviz/v2.md } }
   template_fit:
     description: Как писать текст в слоты чужого шаблона (ёмкость, параллелизм карточек, цифры только из источников)
     source: "подход edit-based генерации PPTAgent (icip-cas/PPTAgent, MIT)"
@@ -78,3 +89,7 @@ skills:
     description: Как устроен хороший дизайн слайда и что в нём зависит от текста (иерархия, воздух, текст и графика, русская типографика, пустые слова)
     source: "адаптировано из Leonxlnx/taste-skill (MIT) и Anthropic canvas-design; Бюро Горбунова; M. Butterick «Practical Typography»"
     versions: { v1: { file: visual_design/v1.md } }
+  typography:
+    description: Типографика текста на слайде (роли различимы по длине, строка 45–75 знаков, без висячих слов и предлогов, формат цифр)
+    source: "адаптировано из скилла typeset pbakaus/impeccable (Apache 2.0); Бюро Горбунова"
+    versions: { v1: { file: typography/v1.md } }

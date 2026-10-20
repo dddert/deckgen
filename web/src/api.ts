@@ -50,13 +50,54 @@ export type Job<T = unknown> = {
   elapsed: number;
 };
 
+export type VizOption = { chart: string; score: number; reasons: string[] };
+export type VizAlt = { chart: string; label: string; score: number; reasons: string[]; preview: string };
+export type VizWhy = {
+  task: string;
+  task_reasons: string[];
+  goal: string | null;
+  source: string | null;
+  options: VizOption[];
+  alternatives: VizAlt[];
+  titles: string[];
+  chosen: number;
+  title_choice: number;
+  current_title: string;
+  insights_source: "llm" | "heuristic";
+  points: string[];
+};
+
 export type VariantView = {
   label: string;
   timings: Record<string, number>;
   files: Record<string, string>;
-  slides: { index: number; title: string; kind: string; template_slide: number; png: string | null }[];
+  slides: { index: number; title: string; kind: string; template_slide: number; png: string | null; viz: VizWhy | null }[];
   audit: AuditReport;
   llm_mode: string;
+};
+
+export type BrandColor = { hex: string; role: string; name: string };
+export type BrandView = {
+  id: string;
+  name: string;
+  colors: BrandColor[];
+  heading_font: string | null;
+  body_font: string | null;
+  spacing: Record<string, number>;
+  rules: string[];
+  sources: string[];
+  notes: string[];
+  logos: { variant: "light" | "dark" | "any"; name: string; url: string }[];
+};
+export type BrandExample = { id: string; name: string; kind: string };
+export type BrandApplied = {
+  name: string;
+  applied: boolean;
+  color_map: Record<string, string>;
+  fonts: Record<string, string>;
+  logos: number;
+  rules: string[];
+  notes: string[];
 };
 
 export type RunView = {
@@ -67,6 +108,7 @@ export type RunView = {
   timings: Record<string, number>;
   llm_stats: Record<string, { calls: number; prompt_tokens: number; completion_tokens: number; errors: number }>;
   variants: Record<string, VariantView>;
+  brand?: BrandApplied;
 };
 
 export type Health = { ok: boolean; version: string; llm: boolean; vlm: boolean; llm_model: string; render: string; t2i: boolean };
@@ -100,9 +142,18 @@ export const api = {
   parse: (id: string) => j<{ job_id: string }>(post(`api/templates/${id}/parse`)),
   preview: (id: string, index: number) => `api/templates/${id}/preview/${index}`,
   examples: () => j<Example[]>(fetch("api/examples")),
+  brands: () => j<BrandExample[]>(fetch("api/brands")),
+  brand: (id: string) => j<BrandView>(fetch(`api/brands/${encodeURIComponent(id)}`)),
+  uploadBrand: (files: File[]) => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append("files", f));
+    return j<BrandView>(fetch("api/brands", { method: "POST", body: fd }));
+  },
   createRun: (fd: FormData) => j<{ job_id: string }>(fetch("api/runs", { method: "POST", body: fd })),
   run: (id: string) => j<RunView>(fetch(`api/runs/${id}`)),
   fix: (run: string, variant: string, ids: string[]) => j<{ job_id: string }>(post(`api/runs/${run}/${variant}/fix`, { ids })),
+  viz: (run: string, variant: string, slide: number, choice: { chart?: number; title?: number }) =>
+    j<{ job_id: string }>(post(`api/runs/${run}/${variant}/slides/${slide}/viz`, choice)),
   job: <T,>(id: string) => j<Job<T>>(fetch(`api/jobs/${id}`)),
   file: (run: string, path: string) => `api/files/${run}/${path}`,
   catalog: () => j<{ id: string; category: string; deterministic: boolean; description: string; fix: string | null }[]>(fetch("api/audit/catalog")),

@@ -11,7 +11,7 @@ run:
 
 # Одна мультимодальная модель закрывает LLM и VLM. На RTX A6000 (48 ГБ, Ampere) —
 # Qwen3.8-27B-FP8 через vLLM (FP8-веса исполняются Marlin-ядрами W8A16). См. MODELS.md.
-# Топ-10 (инференс VK): меняются только base_url / api_key / model.
+# Топ-10 (инференс VK): меняются только base_url / api_key / model. Yandex AI Studio — см. .env.example.
 llm:
   provider: ${LLM_PROVIDER:-openai_compat}   # openai_compat | offline
   base_url: ${LLM_BASE_URL:-http://localhost:18000/v1}
@@ -22,12 +22,16 @@ llm:
   max_tokens: 3000
   timeout_seconds: 120
   structured_output: true        # response_format=json_schema (guided decoding vLLM)
-  max_concurrency: 16            # параллельных запросов; vLLM батчит их сам
+  strict_schema: ${LLM_STRICT_SCHEMA:-false}   # все поля обязательные — строгий режим OpenAI (Yandex AI Studio)
+  max_concurrency: ${LLM_MAX_CONCURRENCY:-16}   # параллельных запросов; vLLM батчит их сам (Yandex AI Studio без подписки — 2)
   json_retries: 2
   fallback_to_offline: true      # модель недоступна/сломала JSON -> эвристика, колода всё равно собирается
   extra_body:
     top_k: 20
     chat_template_kwargs: { enable_thinking: false }   # thinking ломает строгий JSON и съедает бюджет 5 минут
+  extra_headers:                 # Inference API организаторов требует Project-ID; пустое значение не отправляется
+    Project-ID: ${LLM_PROJECT_ID:-}
+    OpenAI-Project: ${LLM_FOLDER_ID:-}   # Yandex AI Studio: ID каталога (model — gpt://<каталог>/<модель>)
 
 vlm:
   provider: ${VLM_PROVIDER:-openai_compat}
@@ -39,11 +43,15 @@ vlm:
   max_tokens: 900
   timeout_seconds: 90
   structured_output: true
-  max_concurrency: 16
+  strict_schema: ${VLM_STRICT_SCHEMA:-false}
+  max_concurrency: ${VLM_MAX_CONCURRENCY:-16}
   json_retries: 1
   fallback_to_offline: true
   extra_body:
     chat_template_kwargs: { enable_thinking: false }
+  extra_headers:
+    Project-ID: ${VLM_PROJECT_ID:-}
+    OpenAI-Project: ${VLM_FOLDER_ID:-}
 
 text_to_image:                   # ⭐ задача со звёздочкой
   enabled: ${T2I_ENABLED:-false}
@@ -60,14 +68,15 @@ prompts:
   registry: ./prompts/registry.yaml
   skills_dir: ./skills
   # Закреплённые версии агентов (меняются здесь, не в коде; в артефакты пишутся фактические)
-  skeleton: v1
-  slide_writer: v3
-  shorten: v2
+  skeleton: v2
+  slide_writer: v4
+  shorten: v3
   slide_classifier: v1
   audit_semantic: v2
   image_prompt: v1
   rewrite: v2
   proofread: v1
+  insights: v1
 
 parsing:
   cache: true
@@ -83,6 +92,10 @@ composing:
   reflow_items: true             # оставшиеся карточки равномерно распределяются по месту удалённых
   proofread: true                # корректура текстов моделью: только орфография/пунктуация, цифры не меняются
 
+brand:                           # брендбук (второй этап): токены JSON, PDF-гайдлайн, папка с логотипами и примерами
+  priority: brand                # brand — при конфликте с шаблоном побеждает брендбук; template — шаблон не трогаем
+  replace_logo: true             # логотип шаблона -> логотип бренда (вариант по яркости фона)
+
 audit:
   contrast_min: 4.5              # WCAG 2 — только в отчёт; решение принимается по APCA (|Lc| ≥ 45 крупный / 55 обычный)
   max_bullets: 6
@@ -96,7 +109,8 @@ audit:
   semantic_checks: true          # VLM по картинке слайда (недетерминированные)
   # что исправляется без вопроса (id проверки или исправления); остальное — по выбору пользователя в UI
   auto_fix: [text_overflow, leftover_placeholder, integrity.empty_slide, integrity.duplicate_slides, off_palette_color,
-             low_contrast, chart_labels, trim_bullets, shorten_text, strip_numbers, text_hygiene, renumber_ordinals]
+             low_contrast, chart_labels, trim_bullets, shorten_text, strip_numbers, text_hygiene, renumber_ordinals,
+             nbsp_widow, decap]
   auto_fix_rounds: 2
 
 export:

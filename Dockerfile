@@ -1,4 +1,5 @@
-# API + пайплайн + LibreOffice (рендер PNG/PDF для VLM-аудита). Модель — отдельный сервис vLLM (docker-compose).
+# API + пайплайн + LibreOffice (рендер PNG/PDF для VLM-аудита). Модель — внешний сервер инференса (LLM_BASE_URL).
+# Запуск не от root (кластер КУБИТ: Pod Security restricted, runAsUser 1000). Всё, что пишется, — в /data (том).
 FROM node:20-slim AS web
 WORKDIR /web
 COPY web/package*.json ./
@@ -16,6 +17,11 @@ RUN pip install --no-cache-dir -e ".[docs]"
 COPY . .
 COPY --from=web /web/dist ./web/dist
 RUN python scripts/fetch_fonts.py data/templates || true
-ENV API_HOST=0.0.0.0 API_PORT=8080 DECKGEN_OUTPUTS=/data/outputs
+# пользователь 1000: результаты и кэш разбора — /data/outputs (постоянный том), профиль LibreOffice — HOME в /tmp
+RUN useradd --uid 1000 --create-home --home-dir /home/app app \
+    && mkdir -p /data/outputs && chown -R 1000:1000 /data
+ENV API_HOST=0.0.0.0 API_PORT=8080 DECKGEN_OUTPUTS=/data/outputs HOME=/tmp PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8
+USER 1000
 EXPOSE 8080
-CMD ["deckgen", "serve"]
+CMD ["deckgen", "serve", "--host", "0.0.0.0", "--port", "8080"]

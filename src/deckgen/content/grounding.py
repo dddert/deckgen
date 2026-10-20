@@ -37,10 +37,37 @@ def source_numbers(pack: ContentPack) -> set[str]:
     return out
 
 
+_SCALE = re.compile(r"\s*(тыс|млн|млрд)[а-яё]*\.?", re.IGNORECASE)
+_MULT = {"тыс": 1e3, "млн": 1e6, "млрд": 1e9}
+
+
+def _rounded_from(m: re.Match, text: str, sources: set[str]) -> bool:
+    """«190 тыс. ₽» при «190 060 ₽» в данных — честное округление: значение × множитель совпадает с числом из
+    данных с точностью до показанного знака."""
+    sc = _SCALE.match(text, m.end())
+    if not sc:
+        return False
+    shown = norm_number(m.group())
+    try:
+        val = float(shown) * _MULT[sc.group(1).lower()]
+    except ValueError:
+        return False
+    step = 10 ** -len(shown.split(".")[1]) if "." in shown else 1
+    tol = step * _MULT[sc.group(1).lower()] / 2
+    for src in sources:
+        try:
+            if abs(float(src) - val) <= tol:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def ungrounded(text: str, sources: set[str]) -> list[str]:
     bad = []
-    for n in numbers_in(text):
-        if n in sources:
+    for m in _NUM.finditer(text or ""):
+        n = norm_number(m.group())
+        if n in sources or _rounded_from(m, text, sources):
             continue
         try:
             if float(n) <= _SMALL_OK and float(n).is_integer():

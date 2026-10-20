@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { api, Finding, RunView, waitJob } from "./api";
+import { api, Finding, RunView, VizWhy, waitJob } from "./api";
 
 const SEV = { error: "ошибка", warning: "предупр.", info: "инфо" } as const;
 const CAT: Record<string, string> = {
@@ -39,12 +39,37 @@ export function Results({ run, onUpdate }: { run: RunView; onUpdate: (r: RunView
   };
 
   const png = v.slides[slide]?.png;
+  const [stamp, setStamp] = useState(0);          // после пересборки — свежий HTML во фрейме
+  const htmlFile = v.files.html;
+
+  const reviseViz = async (choice: { chart?: number; title?: number }) => {
+    const { job_id } = await api.viz(run.run_id, variant, slide, choice);
+    await waitJob(job_id, () => undefined);
+    onUpdate(await api.run(run.run_id));
+    setStamp(Date.now());
+  };
 
   return (
     <section className="card">
       <h2>
-        3. Результат: «{run.title}» <small className="muted">за {run.timings.total?.toFixed(0)} с · режим {run.mode}</small>
+        5. Результат: «{run.title}» <small className="muted">за {run.timings.total?.toFixed(0)} с · режим {run.mode}</small>
       </h2>
+      {run.brand && (
+        <p className="brandline">
+          Брендбук «{run.brand.name}»:{" "}
+          {run.brand.applied ? (
+            <>
+              {Object.keys(run.brand.color_map).length} цветов шаблона →{" "}
+              {Array.from(new Set(Object.values(run.brand.color_map))).map((h) => (
+                <span key={h} className="dotc" style={{ background: `#${h}` }} title={`#${h}`} />
+              ))}{" "}
+              · шрифты {Array.from(new Set(Object.values(run.brand.fonts))).join(", ") || "—"} · логотипов заменено {run.brand.logos}
+            </>
+          ) : (
+            "приоритет у шаблона — разобран, но не применён"
+          )}
+        </p>
+      )}
       {run.notes.map((n) => (
         <p key={n} className="warnline">
           {n}
@@ -95,7 +120,17 @@ export function Results({ run, onUpdate }: { run: RunView; onUpdate: (r: RunView
         </div>
         <div className="viewer">
           <div className="stage">
-            {png ? <img src={api.file(run.run_id, png)} /> : <div className="nopng">нет рендера (LibreOffice не найден)</div>}
+            {png ? (
+              <img src={api.file(run.run_id, png)} />
+            ) : htmlFile ? (
+              <iframe
+                className="slideframe"
+                title={`Слайд ${slide + 1}`}
+                src={`${api.file(run.run_id, htmlFile)}?present&t=${stamp}#${slide + 1}`}
+              />
+            ) : (
+              <div className="nopng">нет рендера (LibreOffice не найден)</div>
+            )}
             {onSlide
               .filter((f) => f.box)
               .map((f) => (
@@ -122,6 +157,9 @@ export function Results({ run, onUpdate }: { run: RunView; onUpdate: (r: RunView
               </span>
             </label>
           ))}
+          {v.slides[slide]?.viz && (
+            <Why key={`${variant}-${slide}`} viz={v.slides[slide].viz!} onApply={reviseViz} />
+          )}
           <div className="fixbar">
             <button className="link" onClick={() => setSelected(new Set(findings.filter((f) => f.fix_id).map((f) => f.id)))}>
               выбрать все исправимые ({findings.filter((f) => f.fix_id).length})
@@ -133,5 +171,93 @@ export function Results({ run, onUpdate }: { run: RunView; onUpdate: (r: RunView
         </div>
       </div>
     </section>
+  );
+}
+
+
+/** Слайд с данными: 2–3 готовых графика с превью и 2–3 вывода — выбор пользователя пересобирает слайд.
+ *  Ниже — почему рейтинг такой: задача по профилю и цели, причины из свойств данных. */
+function Why({ viz, onApply }: { viz: VizWhy; onApply: (c: { chart?: number; title?: number }) => Promise<void> }) {
+  const [chart, setChart] = useState(viz.chosen);
+  const [title, setTitle] = useState(Math.max(0, viz.titles.indexOf(viz.current_title)));
+  const [busy, setBusy] = useState(false);
+  const curTitle = Math.max(0, viz.titles.indexOf(viz.current_title));
+  const changed = chart !== viz.chosen || title !== curTitle;
+
+  const apply = async () => {
+    setBusy(true);
+    try {
+      await onApply({ chart: chart !== viz.chosen ? chart : undefined, title: title !== curTitle ? title : undefined });
+    } catch (e) {
+      alert(String(e));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <div className="why">
+      <h3>
+        Варианты графика и вывода{" "}
+        <span className={viz.insights_source === "llm" ? "src llm" : "src"}>
+          {viz.insights_source === "llm" ? "выводы: модель + расчёт" : "выводы: расчёт по данным"}
+        </span>
+      </h3>
+      <p className="small">
+        Задача: <b>{viz.task}</b>
+        {viz.task_reasons[0] ? ` — ${viz.task_reasons[0]}` : ""}
+      </p>
+      {viz.alternatives.length > 0 && (
+        <div className="alts" role="radiogroup" aria-label="Вариант графика">
+          {viz.alternatives.map((a, i) => (
+            <button
+              key={a.chart + i}
+              type="button"
+              role="radio"
+              aria-checked={i === chart}
+              className={i === chart ? "alt on" : "alt"}
+              onClick={() => setChart(i)}
+              title={a.reasons.join("; ")}
+            >
+              <span className="pv" dangerouslySetInnerHTML={{ __html: a.preview }} />
+              <span className="alabel">
+                <b>{i + 1}. {a.label}</b> <span className="score">{a.score}</span>
+                {i === viz.chosen && <span className="pick">на слайде</span>}
+              </span>
+              <span className="small">{a.reasons.join("; ")}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {viz.alternatives.length === 0 && viz.options.length > 0 && (
+        <ol>
+          {viz.options.map((o, i) => (
+            <li key={o.chart + i} className={i === 0 ? "chosen" : ""}>
+              <b>{o.chart}</b> <span className="score">{o.score}</span>
+              {i === 0 && <span className="pick">на слайде</span>}
+              <br />
+              <span className="small">{o.reasons.join("; ")}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+      {viz.titles.length > 1 && (
+        <fieldset className="titles">
+          <legend className="small">Вывод в заголовке</legend>
+          {viz.titles.map((t, i) => (
+            <label key={i} className={i === title ? "tchoice on" : "tchoice"}>
+              <input type="radio" name="title" checked={i === title} onChange={() => setTitle(i)} />
+              <span>
+                {t}
+                {i === curTitle && <span className="pick">сейчас</span>}
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      )}
+      <button className="primary" disabled={!changed || busy} onClick={apply}>
+        {busy ? "Пересборка…" : "Пересобрать слайд"}
+      </button>
+      {viz.source && <p className="muted small">{viz.source}</p>}
+    </div>
   );
 }

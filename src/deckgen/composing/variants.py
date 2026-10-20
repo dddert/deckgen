@@ -52,10 +52,11 @@ def apply_variant(outline: Outline, variant: str, tm: TemplateModel, pack: Conte
     avail = available_kinds(tm)
     slides = [s.model_copy(deep=True) for s in outline.slides]
     if v.name == "compact":
-        slides = [s for s in slides if s.kind not in (SlideKind.section, SlideKind.agenda, SlideKind.qa)]
+        slides = _drop_service(slides)
         slides = _merge_neighbors(slides, tm)
         for s in slides:
-            if s.viz and s.viz.kind == "chart" and SlideKind.table in avail and _small_table(pack, s.viz.data_ref):
+            if (s.viz and s.viz.kind == "chart" and not s.viz.prepared and SlideKind.table in avail
+                    and _small_table(pack, s.viz.data_ref)):     # тип, выбранный по данным, вариант не меняет
                 s.viz.kind, s.kind = "table", SlideKind.table
     elif v.name == "visual":
         for s in slides:
@@ -64,7 +65,7 @@ def apply_variant(outline: Outline, variant: str, tm: TemplateModel, pack: Conte
                 counts = item_counts(tm, SlideKind.factoids) or [len(nums)]
                 s.kind = SlideKind.factoids
                 s.n_items = min(counts, key=lambda c: abs(c - len(nums)))
-            if s.viz and s.viz.kind == "table" and SlideKind.chart in avail:
+            if s.viz and s.viz.kind == "table" and not s.viz.table_view and SlideKind.chart in avail:
                 s.viz.kind, s.kind = "chart", SlideKind.chart
             s.points = s.points[: max(v.bullets_max, s.n_items or 0)]
         slides = _add_sections(slides, avail)
@@ -74,6 +75,34 @@ def apply_variant(outline: Outline, variant: str, tm: TemplateModel, pack: Conte
     for i, s in enumerate(slides):
         s.index = i
     return outline.model_copy(update={"slides": slides})
+
+
+MIN_SLIDES = 10                    # ТЗ: 10–15 слайдов, компактный вариант тоже
+
+
+def _drop_service(slides: list[OutlineSlide]) -> list[OutlineSlide]:
+    """Компактный вариант без разделителей и содержания — но не ниже MIN_SLIDES. Заголовок снятого разделителя
+    переходит на следующий слайд: разделитель обычно несёт обязательную тему брифа, и она не должна пропасть."""
+    service = (SlideKind.section, SlideKind.agenda, SlideKind.qa)
+    out: list[OutlineSlide] = []
+    budget = len(slides) - MIN_SLIDES
+    carry = None
+    for k, s in enumerate(slides):
+        nxt = slides[k + 1] if k + 1 < len(slides) else None
+        if s.kind == SlideKind.section and nxt is not None and (nxt.kind in (SlideKind.cta, SlideKind.text) or nxt.viz):
+            out.append(s)                       # заголовок призыва к действию не перетираем темой разделителя
+            continue
+        if s.kind in service and budget > 0:
+            budget -= 1
+            if s.kind == SlideKind.section:
+                carry = s.title
+            continue
+        if carry and s.kind not in (SlideKind.title, SlideKind.thanks):
+            if s.viz is None:                   # заголовок-вывод по данным не заменяем темой раздела
+                s.title = carry
+            carry = None
+        out.append(s)
+    return out
 
 
 def _small_table(pack: ContentPack, ref: str) -> bool:
@@ -86,11 +115,12 @@ def _merge_neighbors(slides: list[OutlineSlide], tm: TemplateModel) -> list[Outl
     out: list[OutlineSlide] = []
     mergeable = (SlideKind.cards, SlideKind.text, SlideKind.two_columns)
     card_counts = item_counts(tm, SlideKind.cards)
+    merges = len(slides) - MIN_SLIDES           # сколько слияний можно, не опускаясь ниже минимума
     i = 0
     while i < len(slides):
         s = slides[i]
         nxt = slides[i + 1] if i + 1 < len(slides) else None
-        if nxt is not None and s.kind in mergeable and nxt.kind in mergeable and not s.viz and not nxt.viz:
+        if merges > 0 and nxt is not None and s.kind in mergeable and nxt.kind in mergeable and not s.viz and not nxt.viz:
             pts = (s.points or [s.message])[:3] + (nxt.points or [nxt.message])[:3]
             fits = [c for c in card_counts if c >= len(pts)]
             if fits:
@@ -99,6 +129,7 @@ def _merge_neighbors(slides: list[OutlineSlide], tm: TemplateModel) -> list[Outl
                     "message": f"{s.message} {nxt.message}".strip(), "fact_refs": s.fact_refs + nxt.fact_refs,
                 })
                 out.append(merged)
+                merges -= 1
                 i += 2
                 continue
         out.append(s)

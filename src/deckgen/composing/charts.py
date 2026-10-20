@@ -76,6 +76,8 @@ def make_visual(viz: VizSpec, t: DataTable, design: DesignSystem, bg: str, dark:
     fam = body.family if body else (design.fonts[0] if design.fonts else "Arial")
     size = font_size or max(9.0, min(16.0, (body.size_pt if body else 12) * (1.0 if design.slide_w_in > 11 else 1.2)))
     primary = next((c.hex for c in design.palette if c.role == ColorRole.primary), series_colors(design, bg, 1)[0])
+    if viz.prepared is not None or viz.table_view is not None:
+        return _from_prepared(viz, t, design, bg, box, remove_ids, table_shape_id, fam, size, text, primary, focus)
     cols = numeric_cols(t)
     kind = viz.kind if cols else "table"
     vf = VisualFill(kind=kind, box=box, remove_ids=list(remove_ids or []), table_shape_id=table_shape_id, data_ref=t.id,
@@ -108,6 +110,56 @@ def make_visual(viz: VizSpec, t: DataTable, design: DesignSystem, bg: str, dark:
         point_colors=colors if ctype in ("pie", "doughnut") else [],
     )
     return vf
+
+
+def _from_prepared(viz: VizSpec, t: DataTable, design: DesignSystem, bg: str, box, remove_ids, table_shape_id, fam, size,
+                   text, primary, focus: str = "") -> VisualFill:
+    """Данные графика уже подготовил аналитический слой (тип выбран по профилю и цели) — здесь только стиль
+    шаблона: цвета серий из палитры, шрифт, цвет подписей под фон. Один датасет в разных шаблонах — тот же тип."""
+    kind = "table" if viz.table_view is not None else "chart"
+    vf = VisualFill(kind=kind, box=box, remove_ids=list(remove_ids or []),
+                    table_shape_id=table_shape_id if kind == "table" else None, data_ref=t.id,
+                    font_family=fam, font_size=size, text_color=text, grid_color=mix(text, bg, 0.78), header_fill=primary,
+                    source_note=viz.source)
+    if kind == "table":
+        vf.table = viz.table_view.model_copy(deep=True)
+        return vf
+    ch = viz.prepared.model_copy(deep=True)
+    pie = ch.chart_type in ("pie", "doughnut")
+    n = len(ch.categories) if pie else len(ch.series)
+    colors = series_colors(design, bg, max(1, n))
+    if pie:
+        ch.point_colors = colors
+        ch.series[0].color = colors[0]
+    else:
+        for k, s in enumerate(ch.series):
+            s.color = colors[k % len(colors)]
+        ch.point_colors = highlight(ch, focus, colors[0], bg, design)
+    vf.chart = ch
+    return vf
+
+
+def _stems(text: str) -> set[str]:
+    return {w[:5] for w in re.findall(r"[а-яёa-z]{4,}", text.lower())}
+
+
+def highlight(ch, focus: str, color: str, bg: str, design: DesignSystem | None = None) -> list[str]:
+    """Категории, о которых заголовок («Москва лидирует…»), — цветом акцента, остальные — приглушённым:
+    глаз сразу находит то, о чём вывод. Только одна серия столбцов или полос и 1–2 названные категории из 3+."""
+    if ch.chart_type not in ("bar", "column") or len(ch.series) != 1 or len(ch.categories) < 3 or not focus:
+        return []
+    words = _stems(focus)
+    hits = {i for i, c in enumerate(ch.categories) if (st := _stems(str(c))) and st <= words}
+    if not 1 <= len(hits) <= 2:
+        return []
+    neutral = [c.hex for c in (design.palette if design else []) if c.role == ColorRole.neutral
+               and c.hex != color and 1.6 <= contrast_ratio(c.hex, bg) and distance(c.hex, color) > 60]
+    if neutral:                                # нейтральный цвет палитры (брендбук: «нейтральный #8E8AA3»)
+        return [color if i in hits else neutral[0] for i in range(len(ch.categories))]
+    ink = "FFFFFF" if contrast_ratio("FFFFFF", bg) > contrast_ratio("000000", bg) else "000000"
+    muted = next((c for k in (0.8, 0.75, 0.7, 0.65, 0.6) if contrast_ratio(c := mix(ink, bg, k), bg) >= 1.9),
+                 mix(ink, bg, 0.55))           # «серый + акцент»: прочие — нейтральные, видны на фоне, но не спорят
+    return [color if i in hits else muted for i in range(len(ch.categories))]
 
 
 def _fmt_cell(v) -> str:

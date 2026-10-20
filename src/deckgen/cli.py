@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import typer
@@ -10,7 +11,21 @@ from rich.table import Table
 
 from .settings import Settings
 
-app = typer.Typer(help="Цифровой дизайнер презентаций v2", no_args_is_help=True)
+
+def _utf8_stdio() -> None:
+    """Windows: консоль и перенаправленный вывод в cp1252/cp866 падали на кириллице (UnicodeEncodeError)."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+_utf8_stdio()
+
+app =typer.Typer(help="Цифровой дизайнер презентаций v2", no_args_is_help=True)
 
 
 def _settings(config: Path | None) -> Settings:
@@ -42,14 +57,21 @@ def parse(template: Path, config: Path = typer.Option(None, help="config.yaml"),
 
 @app.command()
 def run(template: Path, content: Path = typer.Argument(..., help="папка контент-пакета или .txt/.md с текстом"),
-        config: Path = typer.Option(None), variant: list[str] = typer.Option(None), slides: int = typer.Option(None)):
+        config: Path = typer.Option(None), variant: list[str] = typer.Option(None), slides: int = typer.Option(None),
+        brand: Path = typer.Option(None, help="брендбук: токены .json, гайдлайн .pdf или папка (логотипы, примеры .pptx)")):
     """Сквозной прогон: шаблон + контент -> 3 варианта (.pptx/.pdf/.html) + аудит."""
     from .content.pack import load_pack, pack_from_text
     from .pipeline.orchestrator import Pipeline
     s = _settings(config)
     pack = load_pack(content) if content.is_dir() else pack_from_text(content.read_text(encoding="utf-8"), target_slides=slides)
     p = Pipeline(s, log=lambda m: rprint(f"[dim]{m}[/]"))
-    res = p.run(template, pack, variant or None, slides)
+    book = None
+    if brand:
+        from .brand.load import load_brand
+        book = load_brand(brand)
+        rprint(f"[bold]брендбук:[/] {book.name} · цветов {len(book.colors)} · шрифты {book.heading_font} / {book.body_font} "
+               f"· логотипов {len(book.logos)} · правил {len(book.rules)}")
+    res = p.run(template, pack, variant or None, slides, brand=book)
     tm = res.timings
     rprint(f"[bold]run:[/] {res.run_dir}\n режим {res.mode} · parse {tm['parse']:.1f}s · outline {tm['outline']:.1f}s · всего {tm['total']:.1f}s")
     t = Table("вариант", "слайдов", "ошибок", "предупр.", "исправлено", "время", "pptx")

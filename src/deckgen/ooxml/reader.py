@@ -86,6 +86,7 @@ class RShape:
     crop: tuple[float, float, float, float] = (0, 0, 0, 0)   # l, t, r, b (доли)
     table: list[list[str]] | None = None
     table_font: RRun | None = None
+    table_cells: list[list[tuple]] | None = None   # (цвет текста, заливка, жирный) каждой ячейки
     chart_part: str | None = None
     diagram: bool = False
     parent: str | None = None
@@ -367,7 +368,13 @@ class PresentationReader:
         if xfrm is None or xfrm.find(q("a:off")) is None or xfrm.find(q("a:ext")) is None:
             return None
         off, ext = xfrm.find(q("a:off")), xfrm.find(q("a:ext"))
-        X, Y, Wd, Ht = xf.apply(int(off.get("x", 0)), int(off.get("y", 0)), int(ext.get("cx", 0)), int(ext.get("cy", 0)))
+        cx, cy = int(ext.get("cx", 0)), int(ext.get("cy", 0))
+        if tag == "graphicFrame":                # таблица: размер — по колонкам и строкам; рамка из Google Slides
+            tbl = el.find(".//" + q("a:tbl"))    # бывает в 4 раза уже настоящей таблицы
+            if tbl is not None:
+                cx = sum(int(g.get("w", 0)) for g in tbl.iter(q("a:gridCol"))) or cx
+                cy = max(cy, sum(int(tr.get("h", 0)) for tr in tbl.iter(q("a:tr"))))
+        X, Y, Wd, Ht = xf.apply(int(off.get("x", 0)), int(off.get("y", 0)), cx, cy)
         box = Box(x=X / self.W, y=Y / self.H, w=Wd / self.W, h=Ht / self.H)
         kind = {"sp": "sp", "pic": "pic", "grpSp": "grp", "graphicFrame": "frame", "cxnSp": "cxn"}[tag]
         s = RShape(id=cnv.get("id", ""), name=cnv.get("name", ""), kind=kind, box=box,
@@ -524,19 +531,24 @@ class PresentationReader:
         tbl = gd.find(q("a:tbl"))
         if tbl is None:
             return
-        rows = []
+        rows, cells = [], []
         font: RRun | None = None
         for tr in tbl.findall(q("a:tr")):
-            row = []
+            row, crow = [], []
             for tc in tr.findall(q("a:tc")):
                 texts = ["".join(t.text or "" for t in p.iter(q("a:t"))) for p in tc.iter(q("a:p"))]
                 row.append("\n".join(t for t in texts if t))
-                if font is None:
-                    rpr = tc.find(".//" + q("a:rPr"))
-                    if rpr is not None:
-                        font = self._run(rpr, "x", [], env, False)
+                rpr = tc.find(".//" + q("a:rPr"))
+                run = self._run(rpr, "x", [], env, False) if rpr is not None else None
+                if font is None and run is not None:
+                    font = run
+                sf = tc.find(q("a:tcPr") + "/" + q("a:solidFill"))
+                # у каждой ячейки свой цвет: шапка — белым по заливке, тело — тёмным по фону слайда
+                crow.append((run.color if run else None, env.ctx.resolve(sf) if sf is not None else None,
+                             bool(run and run.bold)))
             rows.append(row)
-        s.table, s.table_font = rows, font
+            cells.append(crow)
+        s.table, s.table_font, s.table_cells = rows, font, cells
 
 
 class _Env:

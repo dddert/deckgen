@@ -1,0 +1,76 @@
+# Сборка образа (kaniko) и развёртывание в пространство u-<логин> кластера КУБИТ. Только ветка по умолчанию.
+#
+# Переменные проекта (Settings → CI/CD → Variables):
+#   KUBE_NAMESPACE (Variable), KUBE_TOKEN (Variable, Masked, Protected), KUBE_CA (File) — из портала
+#     («ML → Приложения из GitLab → Подключить проект»);
+#   APP_NAME — имя приложения, как в портале (по умолчанию deckgen): адрес https://<APP_NAME>-<логин>.kubit.internal;
+#   LLM_BASE_URL, LLM_SERVED_NAME — сервер инференса (адрес с /v1, имя модели);
+#   LLM_API_KEY, LLM_PROJECT_ID (Masked) — ключ и Project-ID; без них приложение работает без модели (эвристика);
+#   VLM_BASE_URL, VLM_SERVED_NAME — если VLM отдельная (по умолчанию те же, что LLM).
+# Settings → Repository → Deploy tokens: токен с именем ровно gitlab-deploy-token и правом read_registry.
+stages: [build, deploy]
+
+variables:
+  IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+
+default:
+  tags: [kubit]
+
+build:
+  stage: build
+  image:
+    name: ghcr.io/osscontainertools/kaniko:v1.28.4-debug
+    entrypoint: [""]
+  variables:
+    KUBERNETES_MEMORY_LIMIT: "8Gi"           # LibreOffice + node-сборка UI — образ большой
+  script:
+    - mkdir -p /kaniko/.docker
+    - AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$AUTH\"}}}" > /kaniko/.docker/config.json
+    # базовые образы node и python — через зеркало Docker Hub
+    - >-
+      /kaniko/executor
+      --context "$CI_PROJECT_DIR"
+      --dockerfile "$CI_PROJECT_DIR/Dockerfile"
+      --registry-mirror mirror.gcr.io
+      --destination "$IMAGE"
+      --destination "$CI_REGISTRY_IMAGE:latest"
+      --registry-certificate "$CI_REGISTRY=$KUBIT_ROOT_CA"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+deploy:
+  stage: deploy
+  image: alpine:3.21
+  script:
+    - apk add --no-cache kubectl gettext >/dev/null
+    - kubectl config set-cluster kubit --server=https://kubernetes.default.svc --certificate-authority="$KUBE_CA"
+    - kubectl config set-credentials deployer --token="$KUBE_TOKEN"
+    - kubectl config set-context kubit --cluster=kubit --user=deployer --namespace="$KUBE_NAMESPACE"
+    - kubectl config use-context kubit
+    # имя и адрес: <APP_NAME>-<логин>.kubit.internal, логин — из пространства u-<логин>
+    - export APP="deckgen"
+    - export HOST="${APP}-${KUBE_NAMESPACE#u-}.kubit.internal"
+    - export VLM_BASE_URL="${VLM_BASE_URL:-$LLM_BASE_URL}" VLM_SERVED_NAME="${VLM_SERVED_NAME:-$LLM_SERVED_NAME}"
+    # адрес модели не задан — режим без модели (эвристика), а не попытки достучаться до localhost
+    - if [ -n "$LLM_BASE_URL" ]; then export LLM_PROVIDER=openai_compat; else export LLM_PROVIDER=offline; fi
+    # доступ кластера к образам проекта (deploy token gitlab-deploy-token)
+    - kubectl delete secret app-registry --ignore-not-found
+    - kubectl create secret docker-registry app-registry --docker-server="$CI_REGISTRY"
+        --docker-username="$CI_DEPLOY_USER" --docker-password="$CI_DEPLOY_PASSWORD"
+    # ключ модели из Masked-переменных CI: конвейеру нельзя читать секреты, поэтому пересоздаём
+    - kubectl delete secret app-secrets --ignore-not-found
+    - kubectl create secret generic app-secrets --from-literal=llm-api-key="${LLM_API_KEY:-none}"
+        --from-literal=llm-project-id="${LLM_PROJECT_ID:-}"
+    - >-
+      envsubst '${IMAGE} ${APP} ${HOST} ${KUBE_PROJECT} ${LLM_PROVIDER} ${LLM_BASE_URL} ${LLM_SERVED_NAME} ${VLM_BASE_URL} ${VLM_SERVED_NAME}'
+      < k8s/app.yaml |
+      kubectl apply -f - --prune -l kubit.internal/project=$KUBE_PROJECT
+      --prune-allowlist=apps/v1/Deployment --prune-allowlist=apps/v1/StatefulSet
+      --prune-allowlist=core/v1/Service --prune-allowlist=core/v1/ConfigMap
+      --prune-allowlist=batch/v1/CronJob --prune-allowlist=gateway.networking.k8s.io/v1/HTTPRoute
+    - kubectl rollout restart "deployment/$APP"
+    - kubectl rollout status "deployment/$APP" --timeout=10m
+    - echo "Приложение - https://$HOST"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

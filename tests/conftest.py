@@ -8,6 +8,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault("DECKGEN_CONFIG", str(ROOT / "config.yaml"))
+if not os.environ.get("DECKGEN_E2E_LLM"):
+    os.environ.setdefault("DECKGEN_ENV_FILE", "")      # локальный .env с ключами не влияет на офлайн-тесты
 TEMPLATES = sorted((ROOT / "data" / "templates").glob("*.pptx"))
 PACK = ROOT / "data" / "content_packs" / "example_product_launch"
 

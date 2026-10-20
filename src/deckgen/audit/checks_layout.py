@@ -5,6 +5,7 @@ from __future__ import annotations
 from itertools import combinations
 
 from ..models import CheckCategory, Finding, Severity
+from ..render.pptx_builder import SOURCE_NOTE
 from .base import AuditContext, check, finding
 
 C = CheckCategory.layout
@@ -189,6 +190,8 @@ def text_over_graphics(ctx: AuditContext) -> list[Finding]:
     W, H = ctx.tm.design.slide_w_in, ctx.tm.design.slide_h_in
     for sv in ctx.slides:
         for s in sv.text_shapes():
+            if s.name == SOURCE_NOTE:            # «Источник: …» намеренно стоит в зоне графика
+                continue
             slot = sv.ts.slot(s.id)
             if slot is not None and not slot.limited and not sv.is_new(s):
                 continue

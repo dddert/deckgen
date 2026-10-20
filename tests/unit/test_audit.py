@@ -146,6 +146,8 @@ COVERAGE = {
     "content.numbers_grounded": "test_detects_overflow_leftover_numbers",
     "content.ordinal_sequence": "test_ordinal_sequence_and_renumber",
     "content.text_quality": "test_text_quality_and_hygiene",
+    "template.type_hierarchy": "test_typography (образец как эталон)", "layout.widow": "test_typography + nbsp_widow",
+    "layout.measure": "test_typography", "content.all_caps": "test_typography + decap",
 }
 
 
