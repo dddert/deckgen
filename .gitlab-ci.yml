@@ -63,7 +63,7 @@ deploy:
     - kubectl create secret generic app-secrets --from-literal=llm-api-key="${LLM_API_KEY:-none}"
         --from-literal=llm-project-id="${LLM_PROJECT_ID:-}"
     - >-
-      envsubst '${IMAGE} ${APP} ${HOST} ${KUBE_PROJECT} ${LLM_PROVIDER} ${LLM_BASE_URL} ${LLM_SERVED_NAME} ${VLM_BASE_URL} ${VLM_SERVED_NAME}'
+      envsubst '${IMAGE} ${APP} ${HOST} ${KUBE_PROJECT} ${LLM_PROVIDER} ${LLM_BASE_URL} ${LLM_SERVED_NAME} ${VLM_BASE_URL} ${VLM_SERVED_NAME} ${LLM_FOLDER_ID} ${LLM_STRICT_SCHEMA} ${LLM_MAX_CONCURRENCY}'
       < k8s/app.yaml |
       kubectl apply -f - --prune -l kubit.internal/project=$KUBE_PROJECT
       --prune-allowlist=apps/v1/Deployment --prune-allowlist=apps/v1/StatefulSet

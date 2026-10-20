@@ -34,6 +34,13 @@ spec:
             - {name: LLM_SERVED_NAME, value: "${LLM_SERVED_NAME}"}
             - {name: VLM_BASE_URL, value: "${VLM_BASE_URL}"}
             - {name: VLM_SERVED_NAME, value: "${VLM_SERVED_NAME}"}
+            # Yandex AI Studio: ID каталога (заголовок OpenAI-Project), строгая схема, квота параллелизма
+            - {name: LLM_FOLDER_ID, value: "${LLM_FOLDER_ID}"}
+            - {name: VLM_FOLDER_ID, value: "${LLM_FOLDER_ID}"}
+            - {name: LLM_STRICT_SCHEMA, value: "${LLM_STRICT_SCHEMA}"}
+            - {name: VLM_STRICT_SCHEMA, value: "${LLM_STRICT_SCHEMA}"}
+            - {name: LLM_MAX_CONCURRENCY, value: "${LLM_MAX_CONCURRENCY}"}
+            - {name: VLM_MAX_CONCURRENCY, value: "${LLM_MAX_CONCURRENCY}"}
             - name: LLM_API_KEY
               valueFrom: {secretKeyRef: {name: app-secrets, key: llm-api-key}}
             - name: LLM_PROJECT_ID
